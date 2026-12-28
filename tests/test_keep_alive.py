@@ -393,6 +393,54 @@ async def test_ac_with_only_broken_sessions_becomes_unavailable(tmp_path, ac, br
   await wait_for(lambda: bridge_device(ac).commands_queue.empty())
 
 
+async def test_silent_ac_gets_new_sessions_slowly(tmp_path, ac, broker, broker_last):
+  ac.corrupt_sessions = True
+  await start_bridge(tmp_path, [ac], broker, retry_cap=1.0)
+  await wait_for(lambda: b'online' in availability(ac, broker))
+  await wait_for(lambda: broker_last(status_topic(ac, 'available')) == b'offline')
+  start = time.monotonic()
+  ac.corrupt_sessions = False
+  ac.silent_properties = SEVEN  # The AC fetches the questions, but answers none.
+  ac.fetched.clear()
+  await wait_for(lambda: methods_since(ac, start).count('POST') >= 5, timeout=10)
+  # Each session: the 7 questions, and one keep-alive that shows that none was answered.
+  assert methods_since(ac, start)[:37] == (['POST'] + ['PUT'] * 8) * 4 + ['POST']
+  assert len(questions(ac)) == 7 * 4 and set(questions(ac)) == SEVEN
+  # Two waits per session: until that keep-alive, and from there to the next session.
+  posts = [when for when, method in requests_since(ac, start) if method == 'POST']
+  assert gaps(posts[:5]) == pytest.approx([0.2 + 0.4, 0.4 + 0.8, 0.8 + 1.0, 1.0 + 1.0], abs=0.3)
+  assert broker_last(status_topic(ac, 'available')) == b'offline'
+  ac.silent_properties = set()
+  await wait_for(lambda: broker_last(status_topic(ac, 'available')) == b'online', timeout=4)
+  await wait_for(lambda: broker_last(status_topic(ac, 't_temp')) == b'24')
+
+
+async def test_session_is_given_up_only_after_the_ac_had_time_to_answer(notifier):
+  config = notifier._configurations[0]
+  config.has_session, config.broken_sessions = True, 3
+  config.device.queue_read('t_temp')
+
+  class Answer:
+    status = 202
+
+    async def __aenter__(self):
+      config.device.next_command()  # The AC can fetch before its answer gets here.
+      return self
+
+    async def __aexit__(self, *args):
+      pass
+
+  class Session:
+
+    def request(self, *args, **kwargs):
+      return Answer()
+
+  await notifier._perform_request(Session(), config)
+  assert config.has_session and config.broken_sessions == 3
+  await notifier._perform_request(Session(), config)
+  assert not config.has_session and config.broken_sessions == 4
+
+
 async def test_readable_message_resets_the_broken_sessions(device, ac, broker):
   before = len(availability(ac, broker))
   for count in range(2, 6):  # More broken sessions than it takes to become unavailable.

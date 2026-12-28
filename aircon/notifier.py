@@ -218,10 +218,11 @@ class Notifier:
     config.registered = False
     config.keys_exchanged = False
     method = 'PUT' if config.has_session else 'POST'
+    waiting = config.device.commands_queue.qsize() > 0
     body = {
         'local_reg': {
             'ip': self._local_ip,
-            'notify': int(config.device.commands_queue.qsize() > 0),
+            'notify': int(waiting),
             'port': self._port,
             'uri': '/local_lan'
         }
@@ -255,4 +256,9 @@ class Notifier:
       config.retried = False
       if not self._is_offline(config):
         self._set_available(config)
+      elif not waiting:
+        # The AC fetched the questions since the last attempt, and answered none of them. A new
+        # session asks again, after a longer wait each time.
+        config.has_session = False
+        config.broken_sessions += 1
     return status
