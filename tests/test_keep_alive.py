@@ -142,6 +142,45 @@ async def test_error_answers_get_one_immediate_retry(tmp_path, ac, broker):
   assert retries[0] < 0.1 and min(retries[1:]) > 0.15
 
 
+async def test_rejected_puts_do_not_cause_a_fast_loop(tmp_path, ac, broker, real_spacing,
+                                                      monkeypatch):
+  monkeypatch.setattr(Notifier, '_KEEP_ALIVE_INTERVAL', 10.0)
+  ac.reject_puts = ac.never_fetch = True
+  await start_bridge(tmp_path, [ac], broker)
+  await wait_for(lambda: ac.requests)
+  await asyncio.sleep(1.5)
+  # Only the first rejected PUT is followed by a new session at once.
+  assert methods_since(ac, 0) == ['POST', 'PUT', 'POST', 'PUT']
+  assert ac.key_exchanges == 2
+
+
+async def test_ac_that_rejects_every_put_becomes_unavailable(tmp_path, ac, broker, broker_last):
+  ac.reject_puts = True
+  await start_bridge(tmp_path, [ac], broker, retry_cap=1.0)
+  # Before that it is offline too, because it has no session yet.
+  await wait_for(lambda: b'online' in availability(ac, broker))
+  await wait_for(lambda: broker_last(status_topic(ac, 'available')) == b'offline')
+  assert methods_since(ac, 0) == ['POST', 'PUT'] * 3
+  await wait_for(lambda: methods_since(ac, 0).count('POST') >= 7)
+  posts = [when for when, method in requests_since(ac, 0) if method == 'POST']
+  assert gaps(posts[2:7]) == pytest.approx([0.2, 0.4, 0.8, 1.0], abs=0.15)
+  # A registration alone doesn't make it available again.
+  assert availability(ac, broker).count(b'online') == 1
+  assert broker_last(status_topic(ac, 'available')) == b'offline'
+  ac.reject_puts = False
+  await wait_for(lambda: broker_last(status_topic(ac, 'available')) == b'online', timeout=3)
+  await wait_for(lambda: set(questions(ac)) == SEVEN)
+
+
+async def test_new_session_resets_the_failures_only_of_an_unavailable_ac(notifier):
+  config = notifier._configurations[0]
+  for available, failures in ((True, 2), (False, 0)):
+    config.device.available = available
+    config.has_session, config.failures, config.registered = False, 2, True
+    notifier.key_exchanged(config.device)
+    assert config.has_session and config.device.available and config.failures == failures
+
+
 async def test_unavailable_after_three_failures(device, ac, broker, broker_last, attempts, caplog):
   await ac.stop()
   attempts.clear()
@@ -280,15 +319,16 @@ async def test_burst_of_commands_is_one_keep_alive(device, ac, monkeypatch):
   assert requests_since(ac, start)[0][0] - start < 0.05  # Nothing was fetched just before.
 
 
-@pytest.mark.parametrize('failures, has_session, ends_early', [(0, True, True), (1, True, False),
-                                                               (0, False, False)])
-async def test_queued_command_ends_the_wait_only_in_a_working_session(notifier, failures,
+@pytest.mark.parametrize('answered, has_session, ends_early', [(True, True, True),
+                                                               (False, True, False),
+                                                               (True, False, False)])
+async def test_queued_command_ends_the_wait_only_in_a_working_session(notifier, answered,
                                                                       has_session, ends_early):
   notifier._running = True  # Otherwise anything ends the wait.
   config = notifier._configurations[0]
-  config.failures, config.has_session = failures, has_session
+  config.has_session = has_session
   start = time.monotonic()
-  waiting = asyncio.create_task(notifier._wait(config))
+  waiting = asyncio.create_task(notifier._wait(config, answered))
   await asyncio.sleep(0.05)
   config.device.queue_read('t_temp')
   await waiting
@@ -359,6 +399,9 @@ async def test_readable_message_resets_the_broken_sessions(device, ac, broker):
     await ac.report('t_temp', 23)
     await wait_for(lambda: ac.key_exchanges == count, timeout=2)
     await ac.report('t_temp', 22)
+    # An accepted keep-alive, so the failures are not in a row either.
+    await wait_for(lambda: ac.requests[-1][1] == 'PUT')
+    await asyncio.sleep(0.05)
   assert len(availability(ac, broker)) == before and device.available
 
 
@@ -373,7 +416,7 @@ async def test_only_a_readable_message_resets_the_broken_sessions(notifier):
   new_session()
   notifier.session_broken(device)
   new_session()
-  assert config.broken_sessions == 1 and config.failures == 0
+  assert config.broken_sessions == 1
   notifier.session_readable(device)
   assert config.broken_sessions == 0 and device.available
 

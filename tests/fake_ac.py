@@ -101,6 +101,7 @@ class FakeAc:
     self.silent_properties: Set[str] = set()
     self.delay = 0.0
     self.reject = False  # Answers every registration with an error.
+    self.reject_puts = False  # Accepts new sessions, but answers every PUT with an error.
     self.never_fetch = False  # Ignores that commands are waiting.
     self.key_exchange_delay = 0.0
     self.lose_key_exchanges = False  # Accepts a registration, but its key exchange gets lost.
@@ -184,7 +185,7 @@ class FakeAc:
     registration = (await request.json())['local_reg']
     if self.delay:
       await asyncio.sleep(self.delay)
-    if self.reject:
+    if self.reject or self.reject_puts and request.method == 'PUT':
       return web.Response(status=HTTPStatus.INTERNAL_SERVER_ERROR.value)
     new_session = request.method == 'POST'
     if new_session:

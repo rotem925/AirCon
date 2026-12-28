@@ -26,6 +26,8 @@ class _NotifyConfiguration:
   headers: dict
   failures: int = 0  # In a row.
   broken_sessions: int = 0  # In a row, without a readable message from the AC in between.
+  rejected_puts: int = 0  # In a row, without an accepted one in between.
+  retried: bool = False  # The immediate retry was used. An accepted PUT gives it back.
   has_session: bool = False
   registered: bool = False  # The AC accepted a new session, which waits for its key exchange.
   keys_exchanged: bool = False  # Since the last request for a new session.
@@ -103,7 +105,7 @@ class Notifier:
     """The bridge could read a message from the AC."""
     config = self._get_configuration(device)
     config.broken_sessions = 0
-    if config.has_session:
+    if config.has_session and not self._is_offline(config):
       config.device.available = True
 
   async def start(self, session: aiohttp.ClientSession):
@@ -124,19 +126,19 @@ class Notifier:
         await asyncio.sleep(self._KEEP_ALIVE_INTERVAL)
 
   async def _keep_alive(self, session: aiohttp.ClientSession, config: _NotifyConfiguration) -> None:
-    retried = False  # After an error answer, only one attempt is made at once.
     while self._running:
       config.wake.clear()
       status = await self._perform_request(session, config)
-      if status == HTTPStatus.ACCEPTED.value:
-        retried = False
-      elif status is not None and not retried and not self._is_offline(config):
-        retried = True
+      answered = status is not None
+      if (answered and status != HTTPStatus.ACCEPTED.value and not config.retried and
+          not self._is_offline(config)):
+        config.retried = True
         continue
-      await self._wait(config)
+      await self._wait(config, answered)
 
-  async def _wait(self, config: _NotifyConfiguration) -> None:
-    """Waits for the next attempt, which comes early only if the AC can be told of a command."""
+  async def _wait(self, config: _NotifyConfiguration, answered: bool) -> None:
+    """Waits for the next attempt, which comes early only if the AC can be told of a command:
+    it has a session, and answered the last attempt."""
     logging.debug('[KeepAlive] Waiting for notification or timeout')
     start = time.monotonic()
     while self._running:
@@ -147,16 +149,18 @@ class Notifier:
         return
       config.wake.clear()
       await asyncio.sleep(config.busy_until - time.monotonic())  # Not at all if it has passed.
-      if config.has_session and not config.failures and config.device.commands_queue.qsize():
+      if config.has_session and answered and config.device.commands_queue.qsize():
         return
 
   def _is_offline(self, config: _NotifyConfiguration) -> bool:
-    return max(config.failures, config.broken_sessions) >= self._settings.offline_after_failures
+    return max(config.failures, config.broken_sessions,
+               config.rejected_puts) >= self._settings.offline_after_failures
 
   def _delay(self, config: _NotifyConfiguration) -> float:
     """Seconds from one attempt to the next."""
     # Without a key exchange, an accepted registration is going to count as a failure.
-    failures = max(config.failures + int(config.registered), config.broken_sessions)
+    failures = max(config.failures + int(config.registered), config.broken_sessions,
+                   config.rejected_puts)
     if failures < self._settings.offline_after_failures:
       return self._KEEP_ALIVE_INTERVAL
     # The limit on the exponent keeps the number from overflowing after days of failures.
@@ -175,9 +179,9 @@ class Notifier:
       return
     config.registered = False
     config.has_session = True
-    config.failures = 0
     if not config.device.available:
-      # After too many broken sessions, the answers have to show first that this one works.
+      config.failures = 0
+      # After too many sessions that did not work, this one has to show first that it does.
       if not self._is_offline(config):
         config.device.available = True
       config.device.queue_status()
@@ -214,6 +218,8 @@ class Notifier:
       logging.error(f'[KeepAlive] Failed to connect to {config.device.ip_address}, maybe it is offline?')
       if status is not None:
         config.has_session = False
+        if method == 'PUT':
+          config.rejected_puts += 1
       self._count_failure(config)
       return status
 
@@ -222,4 +228,8 @@ class Notifier:
       self._start_session_if_ready(config)
     elif config.has_session:  # Not if it broke in the meantime.
       config.failures = 0
+      config.rejected_puts = 0
+      config.retried = False
+      if not self._is_offline(config):
+        config.device.available = True
     return status
