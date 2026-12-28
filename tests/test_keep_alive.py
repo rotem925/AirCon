@@ -5,7 +5,7 @@ import time
 import aiohttp
 import pytest
 
-from aircon.aircon import AcDevice
+from aircon.aircon import AcDevice, Device
 from aircon.notifier import Notifier
 from aircon.settings import Settings
 from conftest import (PRODUCT_TIMING, _cleanups, bridge_device, command_topic, questions,
@@ -92,7 +92,8 @@ def test_product_timing():
   assert PRODUCT_TIMING == {
       '_KEEP_ALIVE_INTERVAL': 10.0,
       '_REQUEST_TIMEOUT': 5.0,
-      '_TIME_TO_HANDLE_REQUESTS': 0.1
+      '_TIME_TO_HANDLE_REQUESTS': 0.1,
+      '_READBACK_DELAYS': (2.0, 5.0, 10.0)
   }
 
 
@@ -301,6 +302,8 @@ async def test_waiting_questions_are_fetched_without_the_interval(tmp_path, ac, 
 
 async def test_ac_gets_time_after_each_fetch(tmp_path, ac, broker, real_spacing, monkeypatch):
   monkeypatch.setattr(Notifier, '_KEEP_ALIVE_INTERVAL', 10.0)  # Only wake-ups send anything.
+  # As in the product, a read-back comes later than the time the AC gets after a fetch.
+  monkeypatch.setattr(Device, '_READBACK_DELAYS', (0.2, 0.4, 0.8))
   await start_bridge(tmp_path, [ac], broker)
   await wait_until_quiet(ac)
   device = bridge_device(ac)

@@ -5,8 +5,9 @@ import pytest
 
 from aircon.aircon import AcDevice, Device
 from aircon.settings import Settings
-from conftest import (bridge_device, command_topic, questions, start_bridge, status_topic, wait_for,
-                      wait_until_quiet, writes, written_name, written_temps)
+from conftest import (answer_read_backs, bridge_device, command_topic, is_write, questions,
+                      start_bridge, status_topic, wait_for, wait_until_quiet, writes, written_name,
+                      written_temps)
 
 both_modes = pytest.mark.parametrize('mode', ['control_value', 'separate'])
 
@@ -79,11 +80,11 @@ async def test_command_from_ha_gets_a_full_lifetime(lone_device, caplog, second)
   assert not lone_device.pending and len(drops(caplog)) == 1
 
 
-async def test_resend_does_not_extend_the_lifetime(lone_device, caplog):
+async def test_resend_does_not_extend_the_lifetime(lone_device, caplog, monkeypatch):
+  monkeypatch.setattr(Device, '_READBACK_DELAYS', (0.02, 0.04, 0.08))  # Half of the lifetime.
   lone_device.queue_command('t_temp', '25')
   lone_device.next_command()
-  await asyncio.sleep(0.2)
-  lone_device.handle_report('t_temp', 24)
+  await answer_read_backs(lone_device, 't_temp', 24)
   assert lone_device.pending['t_temp'].attempts == 2
   await asyncio.sleep(0.2)
   assert not lone_device.pending and len(drops(caplog)) == 1
@@ -100,7 +101,8 @@ async def test_confirmed_command_is_not_dropped_later(lone_device, caplog):
 
 @both_modes
 async def test_different_value_is_sent_once_more_then_dropped(device, ac, broker, broker_last,
-                                                              caplog):
+                                                              caplog, monkeypatch):
+  monkeypatch.setattr(Device, '_READBACK_DELAYS', (0.02, 0.04, 0.08))  # Twice in one lifetime.
   ac.report_instead['t_temp'] = 24
   await broker.send(command_topic(ac, 't_temp'), '25')
   await wait_for(lambda: writes(ac))
@@ -109,6 +111,25 @@ async def test_different_value_is_sent_once_more_then_dropped(device, ac, broker
   assert len(writes(ac)) == 2
   assert len(drops(caplog)) == 1 and 'AC reported a different value' in drops(caplog)[0]
   assert broker_last(status_topic(ac, 't_temp')) == b'24'
+
+
+@both_modes
+async def test_lifetime_ends_the_second_series_of_read_backs(tmp_path, ac, broker, caplog,
+                                                             monkeypatch):
+  # A tenth of the product's times: the third read-back after the resend would come too late.
+  monkeypatch.setattr(Device, '_READBACK_DELAYS', (0.2, 0.5, 1.0))
+  await start_bridge(tmp_path, [ac], broker, command_lifetime=3.0)
+  await wait_until_quiet(ac)
+  ac.fetched.clear()
+  ac.ignore_commands = True
+  await broker.send(command_topic(ac, 't_temp'), '25')
+  await wait_for(lambda: drops(caplog))
+  await asyncio.sleep(1.2)  # Longer than the read-back that was still waiting.
+  # The last question is the one that follows every drop.
+  assert ['write' if is_write(data) else 'read' for data in ac.fetched
+         ] == ['write', 'read', 'read', 'read', 'write', 'read', 'read', 'read']
+  assert set(questions(ac)) == {written_name(ac)}
+  assert len(drops(caplog)) == 1 and 'not confirmed in time' in drops(caplog)[0]
 
 
 @both_modes

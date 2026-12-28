@@ -28,6 +28,7 @@ PRODUCT_TIMING = {
     name: getattr(Notifier, name)
     for name in ('_KEEP_ALIVE_INTERVAL', '_REQUEST_TIMEOUT', '_TIME_TO_HANDLE_REQUESTS')
 }
+PRODUCT_TIMING['_READBACK_DELAYS'] = Device._READBACK_DELAYS
 
 _cleanups = []  # Async functions, run last to first after each test.
 _web_runners = []
@@ -54,6 +55,7 @@ def fast_bridge(monkeypatch):
   monkeypatch.setattr(Notifier, '_KEEP_ALIVE_INTERVAL', 0.2)
   monkeypatch.setattr(Notifier, '_REQUEST_TIMEOUT', 0.2)
   monkeypatch.setattr(Notifier, '_TIME_TO_HANDLE_REQUESTS', 0.01)
+  monkeypatch.setattr(Device, '_READBACK_DELAYS', (0.05, 0.1, 0.2))
   # The bridge never closes these two, so the tests have to.
   monkeypatch.setattr(web, 'AppRunner', _RecordedAppRunner)
   monkeypatch.setattr(bridge, 'MqttClient', _RecordedMqttClient)
@@ -165,6 +167,24 @@ def written_name(ac: FakeAc) -> str:
 def bridge_device(ac: FakeAc) -> Device:
   """The running bridge's own object for the AC. Needs a broker."""
   return next(device for device in _mqtt_clients[-1]._devices if device.mac_address == ac.mac)
+
+
+def is_write(command: Optional[dict]) -> bool:
+  return command is not None and 'properties' in command
+
+
+async def take_read_back(device: Device) -> None:
+  """Takes the next read-back from a device without a bridge, once it is due."""
+  await wait_for(lambda: not device.commands_queue.empty())
+  assert not is_write(device.next_command())
+  assert device.commands_queue.empty()
+
+
+async def answer_read_backs(device: Device, name: str, value) -> None:
+  """Answers all read-backs that follow one write with the same value."""
+  for _ in Device._READBACK_DELAYS:
+    await take_read_back(device)
+    device.handle_report(name, value)
 
 
 async def wait_until_quiet(ac: FakeAc) -> None:

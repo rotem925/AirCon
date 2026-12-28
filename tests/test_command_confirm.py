@@ -3,10 +3,12 @@ import logging
 
 import pytest
 
-from aircon.aircon import AcDevice
+from aircon.aircon import AcDevice, Device
 from aircon.properties import Power
-from conftest import (bridge_device, command_topic, questions, status_topic, wait_for,
-                      wait_until_quiet, writes, written_name)
+from aircon.settings import Settings
+from conftest import (answer_read_backs, bridge_device, command_topic, is_write, questions,
+                      status_topic, take_read_back, wait_for, wait_until_quiet, writes,
+                      written_name)
 
 both_modes = pytest.mark.parametrize('mode', ['control_value', 'separate'])
 
@@ -36,8 +38,8 @@ def device():
   return device
 
 
-def is_write(command):
-  return command is not None and 'properties' in command
+def drops(caplog):
+  return [r for r in caplog.records if r.levelname == 'WARNING' and 'dropped' in r.getMessage()]
 
 
 def confirmations(caplog):
@@ -125,11 +127,10 @@ async def test_same_command_twice_is_sent_once(bridge_one_ac, ac, broker, caplog
 async def test_repeated_command_asks_again_instead_of_writing_again(device):
   device.queue_command('t_temp', '25')
   assert is_write(device.next_command())
-  assert not is_write(device.next_command())  # The read-back, which the AC does not answer.
+  await take_read_back(device)  # The AC does not answer it.
   device.queue_command('t_temp', '25')
-  assert not is_write(device.next_command())
   assert device.next_command() is None
-  device.handle_report('t_control_value', control(temp=24))  # The AC missed the write.
+  await answer_read_backs(device, 't_control_value', control(temp=24))  # The AC missed the write.
   assert is_write(device.next_command())
 
 
@@ -138,8 +139,8 @@ async def test_replaced_command_is_never_sent(device):
   device.queue_command('t_temp', '26')
   command = device.next_command()
   assert command['properties'][0]['property']['value'] >> 17 & 63 == 26
-  assert not is_write(device.next_command())
   assert device.next_command() is None
+  await take_read_back(device)
 
 
 async def test_fetched_change_is_kept_in_the_next_command(device):
@@ -161,9 +162,11 @@ async def test_report_before_the_fetch_does_not_count_as_an_answer(device):
   assert is_write(device.next_command())
 
 
-async def test_unreadable_control_value_confirms_nothing(device):
+async def test_unreadable_control_value_confirms_nothing(device, monkeypatch):
+  monkeypatch.setattr(Device, '_READBACK_DELAYS', (0.01,))  # A different value is sent at once.
   device.queue_command('t_temp', '25')
   device.next_command()
+  await take_read_back(device)
   unreadable = control(temp=25, fan_speed=2)  # The bridge does not know fan speed 2.
   with pytest.raises(ValueError):
     device.handle_report('t_control_value', unreadable)
@@ -191,7 +194,8 @@ async def test_control_value_command_replaces_separate_one():
   device.queue_command('t_temp', '26')
   assert device.pending.keys() == {'t_control_value'}
   assert device.next_command()['properties'][0]['property']['name'] == 't_control_value'
-  assert not is_write(device.next_command())
+  assert device.next_command() is None
+  await take_read_back(device)
 
 
 async def test_turning_on_with_a_mode_is_one_command(device, caplog):
@@ -221,11 +225,113 @@ async def test_matching_report_before_the_fetch_confirms_nothing(mode, caplog):
   assert not device.pending and len(confirmations(caplog)) == 1
 
 
-async def test_control_value_of_0_says_nothing_about_a_command(device):
+async def test_control_value_of_0_says_nothing_about_a_command(device, monkeypatch):
+  monkeypatch.setattr(Device, '_READBACK_DELAYS', (0.01,))  # A different value is sent at once.
   device.queue_command('t_temp', '25')
-  while device.next_command():
-    pass
+  assert is_write(device.next_command())
+  await take_read_back(device)
   device.handle_report('t_temp', 25)
   device.handle_report('t_control_value', 0)
   assert device.pending and device.commands_queue.empty()  # Not confirmed, and not sent again.
   assert device.get_property('t_temp') == 25 and device.get_property('t_power') == Power.ON
+
+
+@both_modes
+@pytest.mark.parametrize('delays, apply_delay, read_backs', [((0.5, 0.8, 0.8), 0.1, 1),
+                                                             ((0.1, 0.8, 0.8), 0.5, 2),
+                                                             ((0.1, 0.3, 0.8), 0.8, 3)])
+async def test_slow_ac_gets_the_command_once(bridge_one_ac, ac, broker, broker_last, caplog,
+                                             monkeypatch, delays, apply_delay, read_backs):
+  caplog.set_level(logging.INFO)
+  monkeypatch.setattr(Device, '_READBACK_DELAYS', delays)
+  await wait_until_quiet(ac)
+  ac.fetched.clear()
+  ac.apply_delay = apply_delay
+  await broker.send(command_topic(ac, 't_temp'), '25')
+  await wait_for(lambda: writes(ac))
+  await wait_for(lambda: not bridge_device(ac).pending)
+  await wait_for(lambda: broker_last(status_topic(ac, 't_temp')) == b'25')
+  await asyncio.sleep(1.0)  # Longer than any read-back that would still be waiting.
+  assert len(writes(ac)) == 1 and questions(ac) == [written_name(ac)] * read_backs
+  assert len(confirmations(caplog)) == 1 and not drops(caplog)
+  assert not ac.errors
+
+
+@both_modes
+async def test_three_read_backs_after_each_write_before_the_drop(bridge_one_ac, ac, broker, caplog):
+  await wait_until_quiet(ac)
+  ac.fetched.clear()
+  ac.ignore_commands = True
+  await broker.send(command_topic(ac, 't_temp'), '25')
+  await wait_for(lambda: drops(caplog))
+  await asyncio.sleep(0.5)
+  # The last question is the one that follows every drop.
+  assert ['write' if is_write(data) else 'read' for data in ac.fetched
+         ] == (['write'] + ['read'] * 3) * 2 + ['read']
+  assert set(questions(ac)) == {written_name(ac)}
+  assert len(drops(caplog)) == 1
+  assert 'AC reported a different value' in drops(caplog)[0].getMessage()
+
+
+@both_modes
+async def test_own_report_of_the_ac_confirms_without_a_read_back(bridge_one_ac, ac, broker, caplog,
+                                                                 monkeypatch):
+  caplog.set_level(logging.INFO)
+  monkeypatch.setattr(Device, '_READBACK_DELAYS', (0.6, 0.6, 0.6))
+  await wait_until_quiet(ac)
+  ac.fetched.clear()
+  await broker.send(command_topic(ac, 't_temp'), '25')
+  await wait_for(lambda: writes(ac))
+  await ac.report(written_name(ac), control(temp=25) if ac.mode == 'control_value' else 25)
+  await wait_for(lambda: confirmations(caplog), timeout=0.4)
+  await asyncio.sleep(0.8)
+  assert len(writes(ac)) == 1 and not questions(ac)
+
+
+async def test_old_value_sent_unasked_is_not_an_answer(device):
+  device.queue_command('t_temp', '25')
+  device.next_command()
+  for _ in Device._READBACK_DELAYS:
+    for _ in range(4):  # Before the read-back is due.
+      device.handle_report('t_control_value', control(temp=24))
+    assert device.pending['t_control_value'].attempts == 1 and device.commands_queue.empty()
+    await take_read_back(device)
+  device.handle_report('t_control_value', control(temp=24))
+  assert is_write(device.next_command())
+
+
+async def test_due_read_back_wakes_the_keep_alive_loop():
+  woken = []
+  device = AcDevice(_DEVICE_CONFIG, woken.append)
+  device.available = True
+  device.queue_command('t_temp', '25')
+  device.next_command()
+  woken.clear()
+  await take_read_back(device)
+  assert woken == [device]
+
+
+@pytest.mark.parametrize('answered', [0, 1, 2])  # Read-backs, before the command goes away.
+@pytest.mark.parametrize('end', ['confirmed', 'replaced', 'all dropped', 'expired'])
+async def test_no_read_back_for_a_command_that_is_gone(end, answered):
+  device = AcDevice(_DEVICE_CONFIG, lambda device: None, Settings(command_lifetime=30.0))
+  device.available = True
+  device.queue_command('t_temp', '25')
+  pending = device.pending['t_temp']
+  device.next_command()
+  for _ in range(answered):
+    await take_read_back(device)
+    device.handle_report('t_temp', 24)
+  if end == 'confirmed':
+    device.handle_report('t_temp', 25)
+  elif end == 'replaced':
+    device.queue_command('t_temp', '26')  # Its write is not fetched, so it has no read-back yet.
+  elif end == 'all dropped':
+    device.drop_all('AC unavailable')
+  else:
+    device._drop(pending, 'not confirmed in time')  # What the lifetime timer calls.
+    assert not is_write(device.next_command())  # The question that follows the drop.
+  await asyncio.sleep(0.3)
+  if end == 'replaced':
+    assert is_write(device.next_command())
+  assert device.commands_queue.empty()

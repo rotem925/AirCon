@@ -31,6 +31,9 @@ class PendingCommand:
   attempts: int = 1  # 2 after it was sent once more.
   fetched: bool = False
   timer: Optional[asyncio.TimerHandle] = None  # Drops the command at the end of its lifetime.
+  different_answers: int = 0  # To the read-backs since the AC last fetched the command.
+  read_back_timer: Optional[asyncio.TimerHandle] = None  # Queues the next read-back.
+  read_back_asked: bool = False  # The AC fetched the read-back and has not answered it yet.
 
   def __str__(self) -> str:
     return ', '.join(f'{name}={value.name if isinstance(value, enum.Enum) else value}'
@@ -43,6 +46,7 @@ class Command:
   timestamp: int  # Aligns equal priority commands in FIFO.
   command: Dict = field(compare=False)
   pending: Optional[PendingCommand] = field(default=None, compare=False)  # Only for a write.
+  question: Optional[str] = field(default=None, compare=False)  # The property a question is about.
 
 
 class Device(object):
@@ -52,6 +56,9 @@ class Device(object):
   _HUMI_DEVICES = re.compile(r'0001-0401-000[12]')
   _WRITE_PRIORITY = 10
   _READ_BACK_PRIORITY = 20  # Behind the writes, ahead of the routine questions.
+  # Seconds from the fetch of a write to the first read-back, and from each answer that still has a
+  # different value to the next one. An AC can go on reporting the old value for a while.
+  _READBACK_DELAYS = (2.0, 5.0, 10.0)
 
   def __init__(self, config: Dict[str, str], properties: Properties,
                notifier: Callable[['Device'], None], settings: Settings = Settings()):
@@ -175,6 +182,13 @@ class Device(object):
     if all(self.get_property(name) == value for name, value in pending.expected.items()):
       logging.info(f'{self.name}: command confirmed: {pending}')
       self._remove_pending(pending)
+      return
+    if not pending.read_back_asked:
+      return  # An old value that no read-back asked for. The next one is still to come.
+    pending.read_back_asked = False
+    pending.different_answers += 1
+    if pending.different_answers < len(self._READBACK_DELAYS):
+      self._schedule_read_back(pending)
     elif pending.attempts == 1:
       pending.attempts = 2
       pending.fetched = False
@@ -184,8 +198,26 @@ class Device(object):
 
   def _remove_pending(self, pending: PendingCommand) -> None:
     del self.pending[pending.name]
-    if pending.timer:
-      pending.timer.cancel()
+    for timer in (pending.timer, pending.read_back_timer):
+      if timer:
+        timer.cancel()
+
+  def _start_read_backs(self, pending: PendingCommand) -> None:
+    """Asks for the value once the AC had time to do the command, and again if it is different."""
+    pending.different_answers = 0
+    pending.read_back_asked = False
+    self._schedule_read_back(pending)
+
+  def _schedule_read_back(self, pending: PendingCommand) -> None:
+    if pending.read_back_timer:
+      pending.read_back_timer.cancel()
+    delay = self._READBACK_DELAYS[pending.different_answers]
+    logging.debug(f'{self.name}: asking for {pending.name} in {delay} seconds.')
+    pending.read_back_timer = asyncio.get_running_loop().call_later(delay, self._read_back, pending)
+
+  def _read_back(self, pending: PendingCommand) -> None:
+    pending.read_back_timer = None
+    self.queue_read(pending.name, self._READ_BACK_PRIORITY)
 
   def _drop(self, pending: PendingCommand, reason: str) -> None:
     logging.warning(f'{self.name}: command dropped: {pending}. Reason: {reason}.')
@@ -269,11 +301,11 @@ class Device(object):
     logging.info(f'{self.name}: command received: {pending}')
     waiting = self.pending.get(pending.name)
     if self.available and waiting and waiting.expected == pending.expected:
-      # The same command again. If the AC already fetched it, its answer tells whether to resend.
+      # The same command again. If the AC already fetched it, its answers tell whether to resend.
       waiting.attempts = 1
       self._start_lifetime(waiting)
       if waiting.fetched:
-        self.queue_read(waiting.name, self._READ_BACK_PRIORITY)
+        self._start_read_backs(waiting)
       return
     for older in list(self.pending.values()):
       # A command that was queued before the AC first reported t_control_value has its own name.
@@ -335,7 +367,7 @@ class Device(object):
     }
     self._next_command_id += 1
     # By default a lower priority than a command.
-    self.commands_queue.put_nowait(Command(priority, time.time_ns(), command))
+    self.commands_queue.put_nowait(Command(priority, time.time_ns(), command, question=name))
     self._queue_listener(self)
 
   def queue_status(self) -> None:
@@ -351,10 +383,14 @@ class Device(object):
         return None
       pending = entry.pending
       if not pending:
+        asked = self.pending.get(entry.question)
+        # With the timer running, this is a routine question that came before the read-back.
+        if asked and asked.fetched and not asked.read_back_timer:
+          asked.read_back_asked = True
         return entry.command
       if self.pending.get(pending.name) is pending:  # Not replaced, confirmed or dropped.
         pending.fetched = True
-        self.queue_read(pending.name, self._READ_BACK_PRIORITY)
+        self._start_read_backs(pending)
         return entry.command
 
   def update_key(self, key: dict) -> dict:

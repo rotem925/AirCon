@@ -98,6 +98,7 @@ class FakeAc:
     del self.values['t_control_value']
     self.values.update(t_power=1, t_work_mode=2, t_temp=24, f_temp_in=77.0, f_humidity=50)
     self.ignore_commands = False
+    self.apply_delay = 0.0  # Seconds from fetching a write until the AC reports the new value.
     self.report_instead: Dict[str, Any] = {}  # Also changes t_control_value, for its fields.
     self.silent_properties: Set[str] = set()
     self.delay = 0.0
@@ -257,8 +258,13 @@ class FakeAc:
     self.fetch_times.append(time.monotonic())
     self.fetched.append(data)
     for entry in data.get('properties', []):
-      if not self.ignore_commands:
-        self._apply(entry['property']['name'], entry['property']['value'])
+      if self.ignore_commands:
+        continue
+      name, value = entry['property']['name'], entry['property']['value']
+      if self.apply_delay:
+        asyncio.get_running_loop().call_later(self.apply_delay, self._apply, name, value)
+      else:
+        self._apply(name, value)
     for entry in data.get('cmds', []):
       name = parse_qs(urlparse(entry['cmd']['resource']).query)['name'][0]
       value = self._current_value(name)
