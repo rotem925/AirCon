@@ -1,6 +1,7 @@
 from copy import deepcopy
 from dataclasses import dataclass, field, fields
 import enum
+import heapq
 import logging
 import random
 import re
@@ -19,12 +20,26 @@ from .properties import (AcProperties, AirFlow, AirFlowState, Economy, FanSpeed,
                          AcWorkMode, Quiet, TemperatureUnit)
 
 
+@dataclass
+class PendingCommand:
+  """A command that waits for the AC to report the values it asked for."""
+  name: str  # The property written to the AC.
+  command: Dict  # What the AC fetches.
+  expected: Dict[str, Any]  # The values that confirm it, by property.
+  attempts: int = 1  # 2 after it was sent once more.
+  fetched: bool = False
+
+  def __str__(self) -> str:
+    return ', '.join(f'{name}={value.name if isinstance(value, enum.Enum) else value}'
+                     for name, value in self.expected.items())
+
+
 @dataclass(order=True)
 class Command:
   priority: int
   timestamp: int  # Aligns equal priority commands in FIFO.
   command: Dict = field(compare=False)
-  updater: Callable = field(compare=False)
+  pending: Optional[PendingCommand] = field(default=None, compare=False)  # Only for a write.
 
 
 class Device(object):
@@ -34,6 +49,8 @@ class Device(object):
   _HUMI_DEVICES = re.compile(r'0001-0401-000[12]')
   # The properties that a t_control_value report brings with it.
   _CONTROLLED_PROPERTIES = ()
+  _WRITE_PRIORITY = 10
+  _READ_BACK_PRIORITY = 20  # Behind the writes, ahead of the routine questions.
 
   def __init__(self, config: Dict[str, str], properties: Properties, notifier: Callable[[None],
                                                                                         None]):
@@ -59,6 +76,7 @@ class Device(object):
     self._next_command_id = 0
 
     self.commands_queue = queue.PriorityQueue()
+    self.pending: Dict[str, PendingCommand] = {}  # By the property written to the AC.
     self._commands_seq_no = 0
     self._commands_seq_no_lock = threading.Lock()
 
@@ -132,12 +150,39 @@ class Device(object):
     raise NotImplementedError()
 
   def handle_report(self, name: str, value) -> None:
-    """Stores a value that the AC reported."""
+    """Stores a value that the AC reported, and checks it against the command that waits for it."""
     with self._properties_lock:
+      repeated = value == self.get_property(name)
       self.update_property(name, value)
+      if (name == 't_control_value' and name in self.pending and value and repeated and
+          self._control_derived):
+        # Separate reports may have changed the values since this one was decoded.
+        self._update_controlled_properties(value)
       self._reported.add(name)
       if name == 't_control_value' and value and self._control_derived:
         self._reported.update(self._CONTROLLED_PROPERTIES)
+    if name in self.pending and (name != 't_control_value' or self._control_derived):
+      self._check_answer(self.pending[name])
+
+  def _check_answer(self, pending: PendingCommand) -> None:
+    if all(self.get_property(name) == value for name, value in pending.expected.items()):
+      logging.info(f'{self.name}: command confirmed: {pending}')
+      self._remove_pending(pending)
+    elif not pending.fetched:
+      return
+    elif pending.attempts == 1:
+      pending.attempts = 2
+      pending.fetched = False
+      self._queue_write(pending)
+    else:
+      self._drop(pending, 'AC reported a different value')
+
+  def _remove_pending(self, pending: PendingCommand) -> None:
+    del self.pending[pending.name]
+
+  def _drop(self, pending: PendingCommand, reason: str) -> None:
+    logging.warning(f'{self.name}: command dropped: {pending}. Reason: {reason}.')
+    self._remove_pending(pending)
 
   def republish(self) -> None:
     """Publishes the availability and every value the AC has reported."""
@@ -185,14 +230,35 @@ class Device(object):
     if issubclass(data_type, enum.Enum):
       data_value = data_value.value
 
-    command = self._build_command(name, data_value)
-    # There are (usually) no acks on commands, so also queue an update to the
-    # property, to be run once the command is sent.
     typed_value = data_type[value] if issubclass(data_type, enum.Enum) else data_value
-    property_updater = lambda: self.update_property(name, typed_value)
-    # Add as a high priority command.
-    self.commands_queue.put_nowait(Command(10, time.time_ns(), command, property_updater))
+    self._add_pending(
+        PendingCommand(name, self._build_command(name, data_value),
+                       self._expected_values(name, typed_value)))
 
+  def _expected_values(self, name: str, value) -> Dict[str, Any]:
+    """The values the AC reports once it did the command."""
+    return {name: value}
+
+  def _add_pending(self, pending: PendingCommand) -> None:
+    logging.info(f'{self.name}: command received: {pending}')
+    waiting = self.pending.get(pending.name)
+    if waiting and waiting.expected == pending.expected:
+      # The same command again. If the AC already fetched it, its answer tells whether to resend.
+      waiting.attempts = 1
+      if waiting.fetched:
+        self.queue_read(waiting.name, self._READ_BACK_PRIORITY)
+      return
+    for older in list(self.pending.values()):
+      # A command that was queued before the AC first reported t_control_value has its own name.
+      if older.name == pending.name or (pending.name == 't_control_value' and
+                                        older.name in pending.expected):
+        self._remove_pending(older)
+    self.pending[pending.name] = pending
+    self._queue_write(pending)
+
+  def _queue_write(self, pending: PendingCommand) -> None:
+    self.commands_queue.put_nowait(
+        Command(self._WRITE_PRIORITY, time.time_ns(), pending.command, pending))
     self._queue_listener()
 
   def _build_command(self, name: str, data_value: int):
@@ -216,13 +282,15 @@ class Device(object):
     return [data_field.name for data_field in fields(self._properties)]
 
   def queue_read(self, name: str, priority: int = 100) -> None:
-    """Queues a question for one value, unless the same question is already waiting."""
+    """Queues a question for one value. If it is already waiting, it only moves up if needed."""
     resource = 'property.json?name=' + name
     with self.commands_queue.mutex:
-      if any(cmd['cmd']['resource'] == resource
-             for entry in self.commands_queue.queue
-             for cmd in entry.command.get('cmds', [])):
-        return
+      for entry in self.commands_queue.queue:
+        if any(cmd['cmd']['resource'] == resource for cmd in entry.command.get('cmds', [])):
+          if priority < entry.priority:
+            entry.priority = priority
+            heapq.heapify(self.commands_queue.queue)
+          return
     command = {
         'cmds': [{
             'cmd': {
@@ -236,7 +304,7 @@ class Device(object):
     }
     self._next_command_id += 1
     # By default a lower priority than a command.
-    self.commands_queue.put_nowait(Command(priority, time.time_ns(), command, None))
+    self.commands_queue.put_nowait(Command(priority, time.time_ns(), command))
     self._queue_listener()
 
   def queue_status(self) -> None:
@@ -245,13 +313,18 @@ class Device(object):
 
   def next_command(self) -> Optional[dict]:
     """Takes the next command to send to the AC, None when nothing waits."""
-    try:
-      entry = self.commands_queue.get_nowait()
-    except queue.Empty:
-      return None
-    if entry.updater:
-      entry.updater()  #TODO: should be async as well?
-    return entry.command
+    while True:
+      try:
+        entry = self.commands_queue.get_nowait()
+      except queue.Empty:
+        return None
+      pending = entry.pending
+      if not pending:
+        return entry.command
+      if self.pending.get(pending.name) is pending:  # Not replaced, confirmed or dropped.
+        pending.fetched = True
+        self.queue_read(pending.name, self._READ_BACK_PRIORITY)
+        return entry.command
 
   def update_key(self, key: dict) -> dict:
     return self._config.update(key)
@@ -270,6 +343,19 @@ class AcDevice(Device):
                        'f_temp_in', 't_control_value')
   _CONTROLLED_PROPERTIES = ('t_power', 't_fan_speed', 't_work_mode', 't_temp_heatcold', 't_eco',
                             't_temp', 't_fan_power', 't_fan_leftright', 't_fan_mute', 't_temptype')
+  # The bit in t_control_value that tells the AC to change the value, and how to read the value.
+  _CONTROL_CHANGES = {
+      't_fan_speed': (1 << 0, control_value.get_fan_speed),
+      't_power': (1 << 5, control_value.get_power),
+      't_work_mode': (1 << 8, control_value.get_work_mode),
+      't_temp_heatcold': (1 << 12, control_value.get_heat_cold),
+      't_eco': (1 << 14, control_value.get_eco),
+      't_temp': (1 << 16, control_value.get_temp),
+      't_fan_power': (1 << 24, control_value.get_fan_power),
+      't_fan_leftright': (1 << 26, control_value.get_fan_lr),
+      't_fan_mute': (1 << 28, control_value.get_fan_mute),
+      't_temptype': (1 << 30, control_value.get_temptype),
+  }
 
   def __init__(self, config: Dict[str, str], notifier: Callable[[None], None]):
     super().__init__(config, AcProperties(), notifier)
@@ -308,8 +394,8 @@ class AcDevice(Device):
       if value == 'OFF':
         # Pass the command to t_power instead of t_work_mode.
         name = 't_power'
-      else:
-        # Also turn on the AC (if it hasn't already).
+      elif not self.get_property('t_control_value'):
+        # Also turn on the AC (if it hasn't already). In t_control_value, set_work_mode() does it.
         super().queue_command('t_power', 'ON')
 
     # Run base.
@@ -322,12 +408,28 @@ class AcDevice(Device):
       super().queue_command('t_sleep', 'STOP')
       super().queue_command('t_temp_eight', 'OFF')
 
+  # @override because t_control_value brings several values.
+  def _expected_values(self, name: str, value) -> Dict[str, Any]:
+    if name != 't_control_value':
+      return super()._expected_values(name, value)
+    return {
+        changed: read(value)
+        for changed, (flag, read) in self._CONTROL_CHANGES.items()
+        if value & flag
+    }
+
+  def _control_base(self) -> int:
+    """The control value that a new change is added to."""
+    pending = self.pending.get('t_control_value')
+    if pending:  # Its changes are sent together with the new one.
+      return pending.command['properties'][0]['property']['value']
+    return control_value.clear_up_change_flags(self.get_property('t_control_value'))
+
   def get_env_temp(self) -> int:
     return self.get_property('f_temp_in')
 
   def set_power(self, setting: Power) -> None:
-    control = self.get_property('t_control_value')
-    control = control_value.clear_up_change_flags(control)
+    control = self._control_base()
     if (control):
       control = control_value.set_power(control, setting)
       self.queue_command('t_control_value', control)
@@ -342,8 +444,7 @@ class AcDevice(Device):
       return self.get_property('t_power')
 
   def set_temperature(self, setting: int) -> None:
-    control = self.get_property('t_control_value')
-    control = control_value.clear_up_change_flags(control)
+    control = self._control_base()
     if (control):
       control = control_value.set_temp(control, setting)
       self.queue_command('t_control_value', control)
@@ -358,10 +459,9 @@ class AcDevice(Device):
       return self.get_property('t_temp')
 
   def set_work_mode(self, setting: AcWorkMode) -> None:
-    control = self.get_property('t_control_value')
+    control = self._control_base()
     if (control):
-      if control_value.get_power(control) == Power.OFF:
-        control = control_value.set_power(control, Power.ON)
+      control = control_value.set_power(control, Power.ON)
       control = control_value.set_work_mode(control, setting)
       self.queue_command('t_control_value', control)
     else:
@@ -375,8 +475,7 @@ class AcDevice(Device):
       return self.get_property('t_work_mode')
 
   def set_fan_speed(self, setting: FanSpeed) -> None:
-    control = self.get_property('t_control_value')
-    control = control_value.clear_up_change_flags(control)
+    control = self._control_base()
     if (control):
       control = control_value.set_fan_speed(control, setting)
       self.queue_command('t_control_value', control)
@@ -391,8 +490,7 @@ class AcDevice(Device):
       return self.get_property('t_fan_speed')
 
   def set_fan_vertical(self, setting: AirFlow) -> None:
-    control = self.get_property('t_control_value')
-    control = control_value.clear_up_change_flags(control)
+    control = self._control_base()
     if (control):
       control = control_value.set_fan_power(control, setting)
       self.queue_command('t_control_value', control)
@@ -407,8 +505,7 @@ class AcDevice(Device):
       return self.get_property('t_fan_power')
 
   def set_fan_horizontal(self, setting: AirFlow) -> None:
-    control = self.get_property('t_control_value')
-    control = control_value.clear_up_change_flags(control)
+    control = self._control_base()
     if (control):
       control = control_value.set_fan_lr(control, setting)
       self.queue_command('t_control_value', control)
@@ -423,8 +520,7 @@ class AcDevice(Device):
       return self.get_property('t_fan_leftright')
 
   def set_fan_mute(self, setting: Quiet) -> None:
-    control = self.get_property('t_control_value')
-    control = control_value.clear_up_change_flags(control)
+    control = self._control_base()
     if (control):
       control = control_value.set_fan_mute(control, setting)
       self.queue_command('t_control_value', control)
@@ -439,8 +535,7 @@ class AcDevice(Device):
       return self.get_property('t_fan_mute')
 
   def set_fast_heat_cold(self, setting: FastColdHeat):
-    control = self.get_property('t_control_value')
-    control = control_value.clear_up_change_flags(control)
+    control = self._control_base()
     if (control):
       control = control_value.set_heat_cold(control, setting)
       self.queue_command('t_control_value', control)
@@ -455,8 +550,7 @@ class AcDevice(Device):
       return self.get_property('t_temp_heatcold')
 
   def set_eco(self, setting: Economy) -> None:
-    control = self.get_property('t_control_value')
-    control = control_value.clear_up_change_flags(control)
+    control = self._control_base()
     if (control):
       control = control_value.set_eco(control, setting)
       self.queue_command('t_control_value', control)
@@ -471,8 +565,7 @@ class AcDevice(Device):
       return self.get_property('t_eco')
 
   def set_temptype(self, setting: TemperatureUnit) -> None:
-    control = self.get_property('t_control_value')
-    control = control_value.clear_up_change_flags(control)
+    control = self._control_base()
     if (control):
       control = control_value.set_temptype(control, setting)
       self.queue_command('t_control_value', control)
@@ -487,8 +580,7 @@ class AcDevice(Device):
       return self.get_property('t_temptype')
 
   def set_swing(self, setting: AirFlowState) -> None:
-    control = self.get_property("t_control_value")
-    control = control_value.clear_up_change_flags(control)
+    control = self._control_base()
     if control:
       if setting == AirFlowState.OFF:
         control = control_value.set_fan_power(control, AirFlow.OFF)

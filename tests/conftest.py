@@ -3,7 +3,7 @@ import asyncio
 import json
 import os
 import time
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
@@ -12,6 +12,7 @@ import pytest
 
 import aircon
 import aircon.__main__ as bridge
+from aircon.aircon import Device
 from aircon.mqtt_client import MqttClient
 from aircon.notifier import Notifier
 from fake_ac import FakeAc
@@ -133,6 +134,39 @@ def questions(ac: FakeAc) -> List[str]:
       for data in ac.fetched
       for entry in data.get('cmds', [])
   ]
+
+
+def writes(ac: FakeAc) -> List[Tuple[str, Any]]:
+  """The name and value of every write the AC fetched, in order."""
+  return [(entry['property']['name'], entry['property']['value'])
+          for data in ac.fetched
+          for entry in data.get('properties', [])]
+
+
+def written_temps(ac: FakeAc) -> List[int]:
+  """The temperatures the AC was told to change to, in order."""
+  return [value >> 17 & 63 if name == 't_control_value' else value
+          for name, value in writes(ac)
+          if name == 't_temp' or name == 't_control_value' and value >> 16 & 1]
+
+
+def written_name(ac: FakeAc) -> str:
+  """The property the bridge writes to change the temperature."""
+  return 't_control_value' if ac.mode == 'control_value' else 't_temp'
+
+
+def bridge_device(ac: FakeAc) -> Device:
+  """The running bridge's own object for the AC. Needs a broker."""
+  return next(device for device in _mqtt_clients[-1]._devices if device.mac_address == ac.mac)
+
+
+async def wait_until_quiet(ac: FakeAc) -> None:
+  """Waits for the answers to the first routine questions. The next ones are minutes away."""
+  await wait_for(lambda: len(questions(ac)) == 7, timeout=15)
+  device = bridge_device(ac)
+  await wait_for(lambda: device.get_property('t_temp') == ac.values['t_temp'])
+  if ac.mode == 'control_value':
+    await wait_for(lambda: device.get_property('t_control_value'))
 
 
 async def get_status(ac: FakeAc) -> dict:
