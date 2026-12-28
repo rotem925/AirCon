@@ -36,13 +36,9 @@ from .settings import Settings
 
 
 async def query_status_device(device: Device, settings: Settings):
-  _WAIT_FOR_EMPTY_QUEUE = 10.0
   while True:
-    # In case the AC is stuck, and not fetching commands, avoid flooding
-    # the queue with status updates.
-    while device.commands_queue.qsize() > 10:
-      await asyncio.sleep(_WAIT_FOR_EMPTY_QUEUE)
-    device.queue_status()
+    if device.available:  # The notifier asks when the AC becomes available.
+      device.queue_status()
     await asyncio.sleep(settings.status_interval)
 
 async def query_status_worker(devices: [Device], settings: Settings):
@@ -138,8 +134,8 @@ def setup_logger(log_level, use_stderr=False):
   logger.addHandler(logging_handler)
 
 
-async def setup_and_run_http_server(parsed_args, devices: [Device]):
-  query_handlers = QueryHandlers(devices)
+async def setup_and_run_http_server(parsed_args, devices: [Device], notifier: Notifier):
+  query_handlers = QueryHandlers(devices, notifier.key_exchanged, notifier.session_broken)
   app = web.Application()
   app.add_routes([
       web.get('/hisense/status', query_handlers.get_status_handler),
@@ -226,7 +222,7 @@ def build_discovery_config(device: Device, mqtt_topics: dict) -> dict:
 
 async def run(parsed_args):
   settings = Settings.from_args(parsed_args)
-  notifier = Notifier(parsed_args.port)
+  notifier = Notifier(parsed_args.port, settings)
   devices = []
   for i in range(len(parsed_args.config)):
     with open(parsed_args.config[i], 'rb') as f:
@@ -259,7 +255,7 @@ async def run(parsed_args):
 
   async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(connect=5.0)) as session:
     # An AC answers its first registration with a request to the server, so it has to listen by then.
-    await setup_and_run_http_server(parsed_args, devices)
+    await setup_and_run_http_server(parsed_args, devices, notifier)
     await asyncio.gather(query_status_worker(devices, settings), notifier.start(session))
 
 

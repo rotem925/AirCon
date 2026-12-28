@@ -56,7 +56,7 @@ class Device(object):
   _READ_BACK_PRIORITY = 20  # Behind the writes, ahead of the routine questions.
 
   def __init__(self, config: Dict[str, str], properties: Properties,
-               notifier: Callable[[None], None], settings: Settings = Settings()):
+               notifier: Callable[['Device'], None], settings: Settings = Settings()):
     self.name = config['name']
     self.app = config['app']
     self.model = config['model']
@@ -90,7 +90,7 @@ class Device(object):
     self._property_change_listeners = []  # type List[Callable[[str, Any], None]]
 
   @classmethod
-  def create(cls, config: Dict[str, str], notifier: Callable[[None], None],
+  def create(cls, config: Dict[str, str], notifier: Callable[['Device'], None],
              settings: Settings = Settings()):
     model = config['model']
     if cls._FGL_DEVICES.fullmatch(model):
@@ -111,8 +111,12 @@ class Device(object):
 
   @available.setter
   def available(self, value: bool):
-    self._available = value
-    self._notify_listeners('available', 'online' if value else 'offline',retain=True)
+    if value != self._available:
+      self._available = value
+      self._publish_available()
+
+  def _publish_available(self) -> None:
+    self._notify_listeners('available', 'online' if self._available else 'offline', retain=True)
 
   def add_property_change_listener(self, listener: Callable[[str, Any], None]):
     self._property_change_listeners.append(listener)
@@ -209,7 +213,7 @@ class Device(object):
 
   def republish(self) -> None:
     """Publishes the availability and every value the AC has reported."""
-    self.available = self.available
+    self._publish_available()
     with self._properties_lock:
       for name in sorted(self._reported):
         self.update_property(name, self.get_property(name))
@@ -287,7 +291,7 @@ class Device(object):
   def _queue_write(self, pending: PendingCommand) -> None:
     self.commands_queue.put_nowait(
         Command(self._WRITE_PRIORITY, time.time_ns(), pending.command, pending))
-    self._queue_listener()
+    self._queue_listener(self)
 
   def _build_command(self, name: str, data_value: int):
     base_type = self._properties.get_base_type(name)
@@ -333,7 +337,7 @@ class Device(object):
     self._next_command_id += 1
     # By default a lower priority than a command.
     self.commands_queue.put_nowait(Command(priority, time.time_ns(), command))
-    self._queue_listener()
+    self._queue_listener(self)
 
   def queue_status(self) -> None:
     for name in self.status_properties():
@@ -385,7 +389,7 @@ class AcDevice(Device):
       't_temptype': (1 << 30, control_value.get_temptype),
   }
 
-  def __init__(self, config: Dict[str, str], notifier: Callable[[None], None],
+  def __init__(self, config: Dict[str, str], notifier: Callable[['Device'], None],
                settings: Settings = Settings()):
     super().__init__(config, AcProperties(), notifier, settings)
     self.topics = {
@@ -697,7 +701,7 @@ class AcDevice(Device):
 
 class FglDevice(Device):
 
-  def __init__(self, config: Dict[str, str], notifier: Callable[[None], None],
+  def __init__(self, config: Dict[str, str], notifier: Callable[['Device'], None],
                settings: Settings = Settings()):
     super().__init__(config, FglProperties(), notifier, settings)
     self.topics = {
@@ -712,7 +716,7 @@ class FglDevice(Device):
 
 class FglBDevice(Device):
 
-  def __init__(self, config: Dict[str, str], notifier: Callable[[None], None],
+  def __init__(self, config: Dict[str, str], notifier: Callable[['Device'], None],
                settings: Settings = Settings()):
     super().__init__(config, FglBProperties(), notifier, settings)
     self.topics = {
@@ -726,7 +730,7 @@ class FglBDevice(Device):
 
 class HumidifierDevice(Device):
 
-  def __init__(self, config: Dict[str, str], notifier: Callable[[None], None],
+  def __init__(self, config: Dict[str, str], notifier: Callable[['Device'], None],
                settings: Settings = Settings()):
     super().__init__(config, HumidifierProperties(), notifier, settings)
     self.topics = {'env_temp': 'temp', 'power': 'switch'}

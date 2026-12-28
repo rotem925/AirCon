@@ -30,7 +30,7 @@ def control(temp, power=1, work_mode=2, fan_speed=0):
 @pytest.fixture
 def device():
   """A device without a bridge, that takes commands through t_control_value."""
-  device = AcDevice(_DEVICE_CONFIG, lambda: None)
+  device = AcDevice(_DEVICE_CONFIG, lambda device: None)
   device.available = True
   device.handle_report('t_control_value', control(temp=24))
   return device
@@ -184,7 +184,7 @@ async def test_control_value_is_decoded_again_for_a_waiting_command(device):
 
 
 async def test_control_value_command_replaces_separate_one():
-  device = AcDevice(_DEVICE_CONFIG, lambda: None)
+  device = AcDevice(_DEVICE_CONFIG, lambda device: None)
   device.available = True
   device.queue_command('t_temp', '25')  # The AC has not reported t_control_value yet.
   device.handle_report('t_control_value', control(temp=24))
@@ -206,7 +206,7 @@ async def test_turning_on_with_a_mode_is_one_command(device, caplog):
 @both_modes
 async def test_matching_report_before_the_fetch_confirms_nothing(mode, caplog):
   caplog.set_level(logging.INFO)
-  device = AcDevice(_DEVICE_CONFIG, lambda: None)
+  device = AcDevice(_DEVICE_CONFIG, lambda device: None)
   device.available = True
   name, old, new = 't_temp', 24, 25
   if mode == 'control_value':

@@ -12,12 +12,15 @@ from typing import Callable
 
 from .config import Config, Encryption
 from .aircon import Device
-from .error import Error, KeyIdReplaced
+from .error import Error, KeyIdReplaced, UnreadableMessage
 
 
 class QueryHandlers:
 
-  def __init__(self, devices: [Device]):
+  def __init__(self, devices: [Device], key_exchanged: Callable[[Device], None],
+               session_broken: Callable[[Device], None]):
+    self._key_exchanged = key_exchanged
+    self._session_broken = session_broken
     self._devices_map = {}
     for device in devices:
       self._devices_map[device.ip_address] = device
@@ -54,6 +57,7 @@ class QueryHandlers:
     except KeyIdReplaced as e:
       logging.error(f'{e.title}\n{e.message}')
       return web.Response(status=HTTPStatus.NOT_FOUND.value, reason=f'{e.title}\n{e.message}')
+    self._key_exchanged(device)
     return web.json_response(updated_keys)
 
   async def command_handler(self, request: web.Request) -> web.Response:
@@ -76,6 +80,10 @@ class QueryHandlers:
     data = json.loads(post_data)
     try:
       update = self._decrypt_and_validate(device, data)
+    except UnreadableMessage as e:
+      logging.error(f'{device.name}: {e}')
+      self._session_broken(device)
+      return web.Response(status=HTTPStatus.BAD_REQUEST.value, reason='Failed to parse property.')
     except Error:
       logging.exception('Failed to parse property.')
       return web.Response(status=HTTPStatus.BAD_REQUEST.value, reason='Failed to parse property.')
@@ -137,10 +145,14 @@ class QueryHandlers:
 
   def _decrypt_and_validate(self, device: Device, data: dict) -> dict:
     encryption = device.get_dev_encryption()
-    text = self.unpad(encryption.cipher.decrypt(base64.b64decode(data['enc'])))
+    try:
+      text = self.unpad(encryption.cipher.decrypt(base64.b64decode(data['enc'])))
+      received_sign = data['sign']
+    except (KeyError, TypeError, ValueError) as ex:
+      raise UnreadableMessage(f'Failed to decrypt a message, {ex!r}.')
     sign = base64.b64encode(Encryption.hmac_digest(encryption.sign_key, text)).decode('utf-8')
-    if sign != data['sign']:
-      raise Error(f'Invalid signature for:\n{text.decode("utf-8")}!')
+    if sign != received_sign:
+      raise UnreadableMessage('Invalid signature of a message.')
     logging.info('Decrypted: %s', text.decode('utf-8'))
     try:
       return json.loads(text.decode('utf-8'))

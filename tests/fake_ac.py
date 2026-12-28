@@ -100,6 +100,9 @@ class FakeAc:
     self.report_instead: Dict[str, Any] = {}  # Also changes t_control_value, for its fields.
     self.silent_properties: Set[str] = set()
     self.delay = 0.0
+    self.reject = False  # Answers every registration with an error.
+    self.key_exchange_delay = 0.0
+    self.lose_key_exchanges = False  # Accepts a registration, but its key exchange gets lost.
     self.requests: List[Tuple[float, str, str]] = []  # time.monotonic(), method, path
     self.fetched: List[dict] = []  # Empty answers (nothing was waiting) are left out.
     self.key_exchanges = 0
@@ -178,6 +181,8 @@ class FakeAc:
     registration = (await request.json())['local_reg']
     if self.delay:
       await asyncio.sleep(self.delay)
+    if self.reject:
+      return web.Response(status=HTTPStatus.INTERNAL_SERVER_ERROR.value)
     new_session = request.method == 'POST'
     if new_session:
       self._registered = True
@@ -202,13 +207,20 @@ class FakeAc:
       self._bridge_url = f'http://{registration["ip"]}:{registration["port"]}'
       try:
         if new_session:
-          await self._exchange_keys(registration['uri'])
+          try:
+            await self._exchange_keys(registration['uri'])
+          except Exception:
+            self.forget_session()
+            raise
         if registration['notify'] and self._from_bridge:
           await self._fetch_command(registration['uri'])
       except Exception as ex:
         self.errors.append(repr(ex))
 
   async def _exchange_keys(self, uri: str) -> None:
+    await asyncio.sleep(self.key_exchange_delay)
+    if self.lose_key_exchanges:
+      raise ConnectionError('The key exchange got lost.')
     random_1 = ''.join(random.choices(string.ascii_letters + string.digits, k=16))
     time_1 = time.monotonic_ns() % 2**40
     key = {
@@ -220,8 +232,6 @@ class FakeAc:
     }
     async with self._client.post(f'{self._bridge_url}{uri}/key_exchange.json',
                                  json={'key_exchange': key}) as resp:
-      if resp.status != HTTPStatus.OK.value:
-        self.forget_session()
       resp.raise_for_status()
       answer = await resp.json()
     lanip_key = self.config['lanip_key'].encode('utf-8')

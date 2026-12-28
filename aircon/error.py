@@ -3,6 +3,11 @@ class Error(Exception):
   pass
 
 
+class UnreadableMessage(Error):
+  """The AC and the bridge no longer share the encryption of the session."""
+  pass
+
+
 class KeyIdReplaced(Exception):
   """Error class for key id replacement"""
 

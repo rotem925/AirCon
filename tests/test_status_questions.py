@@ -45,11 +45,11 @@ async def test_value_sent_unasked_is_accepted(bridge_one_ac, ac):
 
 def test_other_device_types_ask_everything():
   config = {**_DEVICE_CONFIG, 'model': 'AP-WA1E'}
-  assert len(FglDevice(config, lambda: None).status_properties()) == len(fields(FglProperties))
+  assert len(FglDevice(config, lambda device: None).status_properties()) == len(fields(FglProperties))
 
 
 def test_waiting_question_is_not_queued_twice():
-  device = AcDevice(_DEVICE_CONFIG, lambda: None)
+  device = AcDevice(_DEVICE_CONFIG, lambda device: None)
   device.queue_status()
   device.queue_status()
   device.queue_read('t_temp')
@@ -83,7 +83,7 @@ async def test_unknown_property_report_is_ignored(bridge_one_ac, ac, broker_last
 
 
 def test_unreadable_control_value_publishes_no_defaults():
-  device = AcDevice(_DEVICE_CONFIG, lambda: None)
+  device = AcDevice(_DEVICE_CONFIG, lambda device: None)
   published = []
   device.add_property_change_listener(lambda mac, name, value, retain: published.append(name))
   control = 2 << 1  # Fan speed 2, which the bridge does not know.

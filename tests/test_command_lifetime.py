@@ -34,7 +34,7 @@ async def device(tmp_path, ac, broker) -> Device:
 @pytest.fixture
 def lone_device() -> Device:
   """A device without a bridge, that takes every value separately."""
-  device = AcDevice(_DEVICE_CONFIG, lambda: None, Settings(command_lifetime=0.3))
+  device = AcDevice(_DEVICE_CONFIG, lambda device: None, Settings(command_lifetime=0.3))
   device.available = True
   return device
 
