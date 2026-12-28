@@ -168,6 +168,18 @@ Alternative not taken: republish when HA publishes `online` on `homeassistant/st
   be told to: use `t_control_value` or separate values, ignore a command, report a different value,
   stop answering, answer slowly, or forget its session. A fake broker or a stubbed MQTT client for
   the MQTT side. Test tools are not added to the image's runtime requirements.
+- **A session the bridge cannot read is a broken session.** The encryption runs as one stream per
+  session, so one lost message puts the AC and the bridge out of step. Decision 5 keeps a session
+  through timeouts, so this could otherwise last for days with the AC shown as available. When a
+  message from an AC fails the signature check, it counts as one keep-alive failure and the next
+  keep-alive starts a new session. Three in a row make the AC unavailable, like any other failure.
+- **Read-back questions.** The bridge asks for the value once after each time the AC fetches the
+  command (so at most twice per command). When a command is dropped after the AC fetched it, the
+  bridge asks for the value one more time, so HA shows what the AC really has.
+- **A command for an unavailable AC** is dropped at once, with the same warning line.
+- **Where tests run:** in a throwaway container made from the bridge's own image (same Python and
+  library versions), with no network and the repo mounted read-only. It cannot reach the ACs and it
+  is not the `tornadoac` container.
 - **Left alone:** the unused `$SYS/broker/log/M/subscribe` code in `mqtt_client.py`, the version
   number, the HTTP endpoints `/hisense/status` and `/hisense/command`.
 
