@@ -231,7 +231,7 @@ async def run(parsed_args):
   for i in range(len(parsed_args.config)):
     with open(parsed_args.config[i], 'rb') as f:
       config = json.load(f)
-    device = Device.create(config, notifier.notify)
+    device = Device.create(config, notifier.notify, settings)
     notifier.register_device(device)
     devices.append(device)
 

@@ -63,21 +63,17 @@ class MqttClient(mqtt.Client):
       return self.mqtt_on_subscribe(payload)
     mac_address = topic.rsplit('/', 3)[1]
     prop_name = topic.rsplit('/', 3)[2]
-    value = payload.decode('utf-8')
-    if prop_name == 't_work_mode':
-      if value == 'fan_only':
-        value = 'FAN'
-
-    for device in self._devices:
-      if device.mac_address != mac_address:
-        continue
-      chosen_device = device
-
+    device = next((d for d in self._devices if d.mac_address == mac_address), None)
+    if not device:
+      logging.warning(f'Ignored the MQTT command {topic} {payload}: unknown AC.')
+      return
     try:
-      chosen_device.queue_command(prop_name, value.upper())
-    except Exception:
-      logging.exception('Failed to parse value {} for property {}'.format(
-          value.upper(), prop_name))
+      value = payload.decode('utf-8')
+      if prop_name == 't_work_mode' and value == 'fan_only':
+        value = 'FAN'
+      device.queue_command(prop_name, value.upper())
+    except Exception as ex:
+      logging.warning(f'Ignored the MQTT command {topic} {payload}: {ex!r}')
 
   def mqtt_on_subscribe(self, payload: bytes):
     # The last segment in the space delimited string is the topic.

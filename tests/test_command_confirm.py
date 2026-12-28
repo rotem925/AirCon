@@ -122,7 +122,7 @@ async def test_same_command_twice_is_sent_once(bridge_one_ac, ac, broker, caplog
   assert len(writes(ac)) == 1 and len(confirmations(caplog)) == 1
 
 
-def test_repeated_command_asks_again_instead_of_writing_again(device):
+async def test_repeated_command_asks_again_instead_of_writing_again(device):
   device.queue_command('t_temp', '25')
   assert is_write(device.next_command())
   assert not is_write(device.next_command())  # The read-back, which the AC does not answer.
@@ -133,7 +133,7 @@ def test_repeated_command_asks_again_instead_of_writing_again(device):
   assert is_write(device.next_command())
 
 
-def test_replaced_command_is_never_sent(device):
+async def test_replaced_command_is_never_sent(device):
   device.queue_command('t_temp', '25')
   device.queue_command('t_temp', '26')
   command = device.next_command()
@@ -142,7 +142,7 @@ def test_replaced_command_is_never_sent(device):
   assert device.next_command() is None
 
 
-def test_fetched_change_is_kept_in_the_next_command(device):
+async def test_fetched_change_is_kept_in_the_next_command(device):
   device.queue_command('t_work_mode', 'HEAT')
   assert is_write(device.next_command())
   device.queue_command('t_temp', '26')
@@ -154,14 +154,14 @@ def test_fetched_change_is_kept_in_the_next_command(device):
   assert not device.pending
 
 
-def test_report_before_the_fetch_does_not_count_as_an_answer(device):
+async def test_report_before_the_fetch_does_not_count_as_an_answer(device):
   device.queue_command('t_temp', '25')
   device.handle_report('t_control_value', control(temp=24))
   assert device.pending['t_control_value'].attempts == 1
   assert is_write(device.next_command())
 
 
-def test_unreadable_control_value_confirms_nothing(device):
+async def test_unreadable_control_value_confirms_nothing(device):
   device.queue_command('t_temp', '25')
   device.next_command()
   unreadable = control(temp=25, fan_speed=2)  # The bridge does not know fan speed 2.
@@ -174,7 +174,7 @@ def test_unreadable_control_value_confirms_nothing(device):
   assert not device.pending
 
 
-def test_control_value_is_decoded_again_for_a_waiting_command(device):
+async def test_control_value_is_decoded_again_for_a_waiting_command(device):
   device.handle_report('t_temp', 26)  # From the remote. The stored control value still has 24.
   device.queue_command('t_temp', '24')
   device.next_command()
@@ -183,7 +183,7 @@ def test_control_value_is_decoded_again_for_a_waiting_command(device):
   assert device.get_property('t_temp') == 24
 
 
-def test_control_value_command_replaces_separate_one():
+async def test_control_value_command_replaces_separate_one():
   device = AcDevice(_DEVICE_CONFIG, lambda: None)
   device.available = True
   device.queue_command('t_temp', '25')  # The AC has not reported t_control_value yet.
@@ -194,7 +194,7 @@ def test_control_value_command_replaces_separate_one():
   assert not is_write(device.next_command())
 
 
-def test_turning_on_with_a_mode_is_one_command(device, caplog):
+async def test_turning_on_with_a_mode_is_one_command(device, caplog):
   caplog.set_level(logging.INFO)
   device.handle_report('t_control_value', control(temp=24, power=0))
   device.queue_command('t_work_mode', 'COOL')

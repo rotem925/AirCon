@@ -1,3 +1,4 @@
+import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field, fields
 import enum
@@ -18,6 +19,7 @@ from .error import Error
 from .properties import (AcProperties, AirFlow, AirFlowState, Economy, FanSpeed, FastColdHeat,
                          FglProperties, FglBProperties, HumidifierProperties, Properties, Power,
                          AcWorkMode, Quiet, TemperatureUnit)
+from .settings import Settings
 
 
 @dataclass
@@ -28,6 +30,7 @@ class PendingCommand:
   expected: Dict[str, Any]  # The values that confirm it, by property.
   attempts: int = 1  # 2 after it was sent once more.
   fetched: bool = False
+  timer: Optional[asyncio.TimerHandle] = None  # Drops the command at the end of its lifetime.
 
   def __str__(self) -> str:
     return ', '.join(f'{name}={value.name if isinstance(value, enum.Enum) else value}'
@@ -52,8 +55,8 @@ class Device(object):
   _WRITE_PRIORITY = 10
   _READ_BACK_PRIORITY = 20  # Behind the writes, ahead of the routine questions.
 
-  def __init__(self, config: Dict[str, str], properties: Properties, notifier: Callable[[None],
-                                                                                        None]):
+  def __init__(self, config: Dict[str, str], properties: Properties,
+               notifier: Callable[[None], None], settings: Settings = Settings()):
     self.name = config['name']
     self.app = config['app']
     self.model = config['model']
@@ -68,6 +71,7 @@ class Device(object):
     self._reported = set()  # Properties the AC has reported. The others hold built-in defaults.
     self._control_derived = False  # Whether all of t_control_value's properties were stored.
     self._queue_listener = notifier
+    self._settings = settings
     self._available = False
     self.topics = {}
     self.work_modes = []
@@ -86,15 +90,16 @@ class Device(object):
     self._property_change_listeners = []  # type List[Callable[[str, Any], None]]
 
   @classmethod
-  def create(cls, config: Dict[str, str], notifier: Callable[[None], None]):
+  def create(cls, config: Dict[str, str], notifier: Callable[[None], None],
+             settings: Settings = Settings()):
     model = config['model']
     if cls._FGL_DEVICES.fullmatch(model):
-      return FglDevice(config, notifier)
+      return FglDevice(config, notifier, settings)
     if cls._FGLB_DEVICES.fullmatch(model):
-      return FglBDevice(config, notifier)
+      return FglBDevice(config, notifier, settings)
     if cls._HUMI_DEVICES.fullmatch(model):
-      return HumidifierDevice(config, notifier)
-    return AcDevice(config, notifier)
+      return HumidifierDevice(config, notifier, settings)
+    return AcDevice(config, notifier, settings)
 
   @property
   def is_fahrenheit(self) -> bool:
@@ -179,10 +184,28 @@ class Device(object):
 
   def _remove_pending(self, pending: PendingCommand) -> None:
     del self.pending[pending.name]
+    if pending.timer:
+      pending.timer.cancel()
 
   def _drop(self, pending: PendingCommand, reason: str) -> None:
     logging.warning(f'{self.name}: command dropped: {pending}. Reason: {reason}.')
     self._remove_pending(pending)
+    if pending.fetched:  # The AC may have done it, or a part of it.
+      self.queue_read(pending.name, self._READ_BACK_PRIORITY)
+
+  def drop_all(self, reason: str) -> None:
+    """Drops every waiting command, and the waiting questions."""
+    for pending in list(self.pending.values()):
+      self._drop(pending, reason)
+    with self.commands_queue.mutex:
+      self.commands_queue.queue.clear()
+
+  def _start_lifetime(self, pending: PendingCommand) -> None:
+    if pending.timer:
+      pending.timer.cancel()
+    pending.timer = asyncio.get_running_loop().call_later(self._settings.command_lifetime,
+                                                          self._drop, pending,
+                                                          'not confirmed in time')
 
   def republish(self) -> None:
     """Publishes the availability and every value the AC has reported."""
@@ -242,9 +265,10 @@ class Device(object):
   def _add_pending(self, pending: PendingCommand) -> None:
     logging.info(f'{self.name}: command received: {pending}')
     waiting = self.pending.get(pending.name)
-    if waiting and waiting.expected == pending.expected:
+    if self.available and waiting and waiting.expected == pending.expected:
       # The same command again. If the AC already fetched it, its answer tells whether to resend.
       waiting.attempts = 1
+      self._start_lifetime(waiting)
       if waiting.fetched:
         self.queue_read(waiting.name, self._READ_BACK_PRIORITY)
       return
@@ -254,6 +278,10 @@ class Device(object):
                                         older.name in pending.expected):
         self._remove_pending(older)
     self.pending[pending.name] = pending
+    if not self.available:
+      self._drop(pending, 'AC unavailable')
+      return
+    self._start_lifetime(pending)
     self._queue_write(pending)
 
   def _queue_write(self, pending: PendingCommand) -> None:
@@ -357,8 +385,9 @@ class AcDevice(Device):
       't_temptype': (1 << 30, control_value.get_temptype),
   }
 
-  def __init__(self, config: Dict[str, str], notifier: Callable[[None], None]):
-    super().__init__(config, AcProperties(), notifier)
+  def __init__(self, config: Dict[str, str], notifier: Callable[[None], None],
+               settings: Settings = Settings()):
+    super().__init__(config, AcProperties(), notifier, settings)
     self.topics = {
         'env_temp': 'f_temp_in',
         'fan_speed': 't_fan_speed',
@@ -394,7 +423,8 @@ class AcDevice(Device):
       if value == 'OFF':
         # Pass the command to t_power instead of t_work_mode.
         name = 't_power'
-      elif not self.get_property('t_control_value'):
+      elif self.available and not self.get_property('t_control_value'):
+        AcWorkMode[value]  # Raises on an unknown mode, before anything is queued.
         # Also turn on the AC (if it hasn't already). In t_control_value, set_work_mode() does it.
         super().queue_command('t_power', 'ON')
 
@@ -631,8 +661,7 @@ class AcDevice(Device):
     elif name == 't_temptype':
       return self.set_temptype(value)
     else:
-      logging.error('Cannot convert to control value property {}'.format(name))
-      raise ValueError()
+      raise ValueError('Cannot convert to control value property {}'.format(name))
 
   def _update_controlled_properties(self, control: int):
     power = control_value.get_power(control)
@@ -668,8 +697,9 @@ class AcDevice(Device):
 
 class FglDevice(Device):
 
-  def __init__(self, config: Dict[str, str], notifier: Callable[[None], None]):
-    super().__init__(config, FglProperties(), notifier)
+  def __init__(self, config: Dict[str, str], notifier: Callable[[None], None],
+               settings: Settings = Settings()):
+    super().__init__(config, FglProperties(), notifier, settings)
     self.topics = {
         'fan_speed': 'fan_speed',
         'work_mode': 'operation_mode',
@@ -682,8 +712,9 @@ class FglDevice(Device):
 
 class FglBDevice(Device):
 
-  def __init__(self, config: Dict[str, str], notifier: Callable[[None], None]):
-    super().__init__(config, FglBProperties(), notifier)
+  def __init__(self, config: Dict[str, str], notifier: Callable[[None], None],
+               settings: Settings = Settings()):
+    super().__init__(config, FglBProperties(), notifier, settings)
     self.topics = {
         'fan_speed': 'fan_speed',
         'work_mode': 'operation_mode',
@@ -695,6 +726,7 @@ class FglBDevice(Device):
 
 class HumidifierDevice(Device):
 
-  def __init__(self, config: Dict[str, str], notifier: Callable[[None], None]):
-    super().__init__(config, HumidifierProperties(), notifier)
+  def __init__(self, config: Dict[str, str], notifier: Callable[[None], None],
+               settings: Settings = Settings()):
+    super().__init__(config, HumidifierProperties(), notifier, settings)
     self.topics = {'env_temp': 'temp', 'power': 'switch'}
