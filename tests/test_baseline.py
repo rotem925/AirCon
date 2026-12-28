@@ -49,7 +49,7 @@ async def test_ac_value_reaches_broker(mode, tmp_path, ac, broker, broker_last):
   await start_bridge(tmp_path, [ac], broker)
   await wait_for(lambda: broker_last(status_topic(ac, 't_temp')) == b'24', _TIMEOUT)
   await wait_for(lambda: broker_last(status_topic(ac, 't_work_mode')) == b'cool', _TIMEOUT)
-  assert broker_last(status_topic(ac, 't_fan_speed')) == b'auto'
+  await wait_for(lambda: broker_last(status_topic(ac, 't_fan_speed')) == b'auto', _TIMEOUT)
   assert broker.retained[f'hisense_ac/{ac.mac}/available/status'] == b'online'
   assert broker.retained['hisense_ac/LWT'] == b'online'
   assert not ac.errors

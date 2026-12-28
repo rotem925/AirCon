@@ -5,7 +5,6 @@ from http import HTTPStatus
 import json
 import math
 import logging
-import queue
 import random
 import string
 import time
@@ -22,6 +21,17 @@ class QueryHandlers:
     self._devices_map = {}
     for device in devices:
       self._devices_map[device.ip_address] = device
+    self._unknown_ips = set()  # Already logged.
+
+  def _get_requesting_device(self, request: web.Request) -> Device:
+    """The AC that sent the request. Refuses a request from any other address."""
+    device = self._devices_map.get(request.remote)
+    if not device:
+      if request.remote not in self._unknown_ips:
+        self._unknown_ips.add(request.remote)
+        logging.warning(f'Refused a request from {request.remote}, which is not a configured AC.')
+      raise web.HTTPNotFound()
+    return device
 
   async def key_exchange_handler(self, request: web.Request) -> web.Response:
     """Handles a key exchange.
@@ -31,6 +41,7 @@ class QueryHandlers:
     server. Fortunately the lanip_key_id (and lanip_key) are static for a given
     AC.
     """
+    device = self._get_requesting_device(request)
     updated_keys = {}
     post_data = await request.text()
     data = json.loads(post_data)
@@ -39,7 +50,7 @@ class QueryHandlers:
       if key['ver'] != 1 or key['proto'] != 1 or key.get('sec'):
         logging.error(f'Invalid key exchange: {data}')
         raise web.HTTPBadRequest(reason=f'Invalid key exchange: {data}')
-      updated_keys = self._devices_map[request.remote].update_key(key)
+      updated_keys = device.update_key(key)
     except KeyIdReplaced as e:
       logging.error(f'{e.title}\n{e.message}')
       return web.Response(status=HTTPStatus.NOT_FOUND.value, reason=f'{e.title}\n{e.message}')
@@ -51,22 +62,16 @@ class QueryHandlers:
     builds the JSON, encrypts and signs it, and sends it to the AC.
     """
     command = {}
-    device = self._devices_map[request.remote]
+    device = self._get_requesting_device(request)
     command['seq_no'] = device.get_command_seq_no()
-    try:
-      command_entry = device.commands_queue.get_nowait()
-      command['data'], property_updater = command_entry.command, command_entry.updater
-    except queue.Empty:
-      command['data'], property_updater = {}, None
-    if property_updater:
-      property_updater()  #TODO: should be async as well?
+    command['data'] = device.next_command() or {}
     return web.json_response(self._encrypt_and_sign(device, command))
 
   async def property_update_handler(self, request: web.Request) -> web.Response:
     """Handles a property update request.
     Decrypts, validates, and pushes the value into the local properties store.
     """
-    device = self._devices_map[request.remote]
+    device = self._get_requesting_device(request)
     post_data = await request.text()
     data = json.loads(post_data)
     try:
@@ -87,7 +92,7 @@ class QueryHandlers:
         name = 'f_voltage'
       data_type = device.get_property_type(name)
       value = data_type(update['data']['value'])
-      device.report_property(name, value)
+      device.handle_report(name, value)
     except Exception as ex:
       logging.error('Failed to handle {}. Exception = {}'.format(update, ex))
       #TODO: Should return internal error?

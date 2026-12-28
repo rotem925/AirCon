@@ -4,7 +4,9 @@ import json
 import os
 import time
 from typing import Callable, List, Optional
+from urllib.parse import parse_qs, urlparse
 
+import aiohttp
 from aiohttp import web
 import pytest
 
@@ -124,6 +126,23 @@ def command_topic(ac: FakeAc, prop: str) -> str:
   return f'hisense_ac/{ac.mac}/{prop}/command'
 
 
+def questions(ac: FakeAc) -> List[str]:
+  """The names of the values the AC was asked for, in order."""
+  return [
+      parse_qs(urlparse(entry['cmd']['resource']).query)['name'][0]
+      for data in ac.fetched
+      for entry in data.get('cmds', [])
+  ]
+
+
+async def get_status(ac: FakeAc) -> dict:
+  """The values the bridge holds for the AC."""
+  url = f'http://127.0.0.1:{ac.bridge_port}/hisense/status'
+  async with aiohttp.ClientSession() as session:
+    async with session.get(url, params={'device_ip': ac.ip}) as resp:
+      return (await resp.json())['devices'][0]['props']
+
+
 @pytest.fixture
 def mode() -> str:
   """How the AC takes commands. Override with @pytest.mark.parametrize('mode', ...)."""
@@ -162,6 +181,7 @@ async def bridge_one_ac(tmp_path, ac, broker, broker_last) -> asyncio.Task:
   task = await start_bridge(tmp_path, [ac], broker)
   await wait_for(lambda: task.done() or
                  (ac.key_exchanges and command_topic(ac, 't_temp') in broker.subscriptions and
+                  f'homeassistant/climate/{ac.mac}/hvac/config' in broker.retained and
                   broker_last(status_topic(ac, 'available')) == b'online'),
                  timeout=15)
   if task.done():

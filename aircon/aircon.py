@@ -7,7 +7,7 @@ import re
 import string
 import threading
 import time
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 import queue
 from Crypto.Cipher import AES
 
@@ -49,6 +49,7 @@ class Device(object):
     self._properties = properties
     self._properties_lock = threading.RLock()
     self._reported = set()  # Properties the AC has reported. The others hold built-in defaults.
+    self._control_derived = False  # Whether all of t_control_value's properties were stored.
     self._queue_listener = notifier
     self._available = False
     self.topics = {}
@@ -122,18 +123,20 @@ class Device(object):
         setattr(self._properties, name, value)
         # logging.debug('Updated properties: %s' % self._properties)
         if name == 't_control_value':
-          self._update_controlled_properties(value)
+          self._control_derived = False
+          self._update_controlled_properties(value)  # Raises on a value it doesn't know.
+          self._control_derived = True
       self._notify_listeners(name, notify_value)
 
   def _update_controlled_properties(self, control: int):
     raise NotImplementedError()
 
-  def report_property(self, name: str, value) -> None:
+  def handle_report(self, name: str, value) -> None:
     """Stores a value that the AC reported."""
     with self._properties_lock:
       self.update_property(name, value)
       self._reported.add(name)
-      if name == 't_control_value' and value:
+      if name == 't_control_value' and value and self._control_derived:
         self._reported.update(self._CONTROLLED_PROPERTIES)
 
   def republish(self) -> None:
@@ -208,23 +211,47 @@ class Device(object):
   def _convert_to_control_value(self, name: str, value) -> int:
     raise NotImplementedError()
 
-  def queue_status(self) -> None:
-    for data_field in fields(self._properties):
-      command = {
-          'cmds': [{
-              'cmd': {
-                  'method': 'GET',
-                  'resource': 'property.json?name=' + data_field.name,
-                  'uri': '/local_lan/property/datapoint.json',
-                  'data': '',
-                  'cmd_id': self._next_command_id,
-              }
-          }]
-      }
-      self._next_command_id += 1
-      # Add as a lower-priority command.
-      self.commands_queue.put_nowait(Command(100, time.time_ns(), command, None))
+  def status_properties(self) -> List[str]:
+    """The values the routine questions ask for."""
+    return [data_field.name for data_field in fields(self._properties)]
+
+  def queue_read(self, name: str, priority: int = 100) -> None:
+    """Queues a question for one value, unless the same question is already waiting."""
+    resource = 'property.json?name=' + name
+    with self.commands_queue.mutex:
+      if any(cmd['cmd']['resource'] == resource
+             for entry in self.commands_queue.queue
+             for cmd in entry.command.get('cmds', [])):
+        return
+    command = {
+        'cmds': [{
+            'cmd': {
+                'method': 'GET',
+                'resource': resource,
+                'uri': '/local_lan/property/datapoint.json',
+                'data': '',
+                'cmd_id': self._next_command_id,
+            }
+        }]
+    }
+    self._next_command_id += 1
+    # By default a lower priority than a command.
+    self.commands_queue.put_nowait(Command(priority, time.time_ns(), command, None))
     self._queue_listener()
+
+  def queue_status(self) -> None:
+    for name in self.status_properties():
+      self.queue_read(name)
+
+  def next_command(self) -> Optional[dict]:
+    """Takes the next command to send to the AC, None when nothing waits."""
+    try:
+      entry = self.commands_queue.get_nowait()
+    except queue.Empty:
+      return None
+    if entry.updater:
+      entry.updater()  #TODO: should be async as well?
+    return entry.command
 
   def update_key(self, key: dict) -> dict:
     return self._config.update(key)
@@ -238,6 +265,9 @@ class Device(object):
 
 class AcDevice(Device):
 
+  # What Home Assistant uses, and t_control_value, which commands are built on.
+  STATUS_PROPERTIES = ('t_power', 't_work_mode', 't_temp', 't_fan_speed', 't_fan_power',
+                       'f_temp_in', 't_control_value')
   _CONTROLLED_PROPERTIES = ('t_power', 't_fan_speed', 't_work_mode', 't_temp_heatcold', 't_eco',
                             't_temp', 't_fan_power', 't_fan_leftright', 't_fan_mute', 't_temptype')
 
@@ -253,6 +283,10 @@ class AcDevice(Device):
     }
     self.work_modes = ['off', 'fan_only', 'heat', 'cool', 'dry', 'auto']
     self.fan_modes = ['auto', 'lower', 'low', 'medium', 'high', 'higher']
+
+  # @override to ask only for what is used.
+  def status_properties(self) -> List[str]:
+    return list(self.STATUS_PROPERTIES)
 
   # @override to add special support for t_power.
   def update_property(self, name: str, value) -> None:

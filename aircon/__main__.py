@@ -35,8 +35,7 @@ from .query_handlers import QueryHandlers
 from .settings import Settings
 
 
-async def query_status_device(device: Device):
-  _STATUS_UPDATE_INTERVAL = 600.0
+async def query_status_device(device: Device, settings: Settings):
   _WAIT_FOR_EMPTY_QUEUE = 10.0
   while True:
     # In case the AC is stuck, and not fetching commands, avoid flooding
@@ -44,10 +43,11 @@ async def query_status_device(device: Device):
     while device.commands_queue.qsize() > 10:
       await asyncio.sleep(_WAIT_FOR_EMPTY_QUEUE)
     device.queue_status()
-    await asyncio.sleep(_STATUS_UPDATE_INTERVAL)
+    await asyncio.sleep(settings.status_interval)
 
-async def query_status_worker(devices: [Device]):
-  await asyncio.wait([asyncio.create_task(query_status_device(device)) for device in devices])
+async def query_status_worker(devices: [Device], settings: Settings):
+  await asyncio.wait(
+      [asyncio.create_task(query_status_device(device, settings)) for device in devices])
 
 def ParseArguments() -> argparse.Namespace:
   """Parse command line arguments."""
@@ -260,7 +260,7 @@ async def run(parsed_args):
   async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(connect=5.0)) as session:
     # An AC answers its first registration with a request to the server, so it has to listen by then.
     await setup_and_run_http_server(parsed_args, devices)
-    await asyncio.gather(query_status_worker(devices), notifier.start(session))
+    await asyncio.gather(query_status_worker(devices, settings), notifier.start(session))
 
 
 def _escape_name(name: str):
