@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from conftest import command_topic, status_topic, wait_for
+from conftest import command_topic, start_bridge, status_topic, wait_for
 
 # Generous, because the bridge can block its event loop for a second at a time.
 _TIMEOUT = 15
@@ -40,8 +40,13 @@ async def test_discovery_message_unchanged(bridge_one_ac, ac, broker):
 
 
 @both_modes
-async def test_ac_value_reaches_broker(bridge_one_ac, ac, broker, broker_last):
-  ac.values.update(t_power=1, t_work_mode=2, t_temp=24, t_fan_speed=0)
+async def test_ac_value_reaches_broker(mode, tmp_path, ac, broker, broker_last):
+  values = {'t_power': 1, 't_work_mode': 2, 't_temp': 24, 't_fan_speed': 0}
+  ac.values.update(values)
+  if mode == 'control_value':
+    # Only t_control_value can bring them, so a wrong decoding is not covered up by a direct answer.
+    ac.silent_properties = set(values)
+  await start_bridge(tmp_path, [ac], broker)
   await wait_for(lambda: broker_last(status_topic(ac, 't_temp')) == b'24', _TIMEOUT)
   await wait_for(lambda: broker_last(status_topic(ac, 't_work_mode')) == b'cool', _TIMEOUT)
   assert broker_last(status_topic(ac, 't_fan_speed')) == b'auto'
