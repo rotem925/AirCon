@@ -50,8 +50,6 @@ class Device(object):
   _FGL_DEVICES = re.compile(r'AP-W[ACDF]\dE')
   _FGLB_DEVICES = re.compile(r'AP-WB\dE')
   _HUMI_DEVICES = re.compile(r'0001-0401-000[12]')
-  # The properties that a t_control_value report brings with it.
-  _CONTROLLED_PROPERTIES = ()
   _WRITE_PRIORITY = 10
   _READ_BACK_PRIORITY = 20  # Behind the writes, ahead of the routine questions.
 
@@ -69,7 +67,6 @@ class Device(object):
     self._properties = properties
     self._properties_lock = threading.RLock()
     self._reported = set()  # Properties the AC has reported. The others hold built-in defaults.
-    self._control_derived = False  # Whether all of t_control_value's properties were stored.
     self._queue_listener = notifier
     self._settings = settings
     self._available = False
@@ -151,10 +148,7 @@ class Device(object):
         setattr(self._properties, name, value)
         # logging.debug('Updated properties: %s' % self._properties)
         if name == 't_control_value':
-          self._control_derived = False
-          if value:  # 0 is from an AC that doesn't use it, and says nothing about the others.
-            self._update_controlled_properties(value)  # Raises on a value it doesn't know.
-            self._control_derived = True
+          self._update_controlled_properties(value)
       self._notify_listeners(name, notify_value)
 
   def _update_controlled_properties(self, control: int):
@@ -165,15 +159,15 @@ class Device(object):
     with self._properties_lock:
       repeated = value == self.get_property(name)
       self.update_property(name, value)
-      if (name == 't_control_value' and name in self.pending and value and repeated and
-          self._control_derived):
-        # Separate reports may have changed the values since this one was decoded.
-        self._update_controlled_properties(value)
       self._reported.add(name)
-      if name == 't_control_value' and value and self._control_derived:
-        self._reported.update(self._CONTROLLED_PROPERTIES)
-    if name in self.pending and (name != 't_control_value' or self._control_derived):
+      conclusive = self._handle_controlled_properties(name, value, repeated)
+    if name in self.pending and conclusive:
       self._check_answer(self.pending[name])
+
+  def _handle_controlled_properties(self, name: str, value, repeated: bool) -> bool:
+    """Handles the other values that a report brings with it. Returns whether the report tells if
+    the AC did a command."""
+    return True
 
   def _check_answer(self, pending: PendingCommand) -> None:
     if not pending.fetched:
@@ -378,6 +372,7 @@ class AcDevice(Device):
   # What Home Assistant uses, and t_control_value, which commands are built on.
   STATUS_PROPERTIES = ('t_power', 't_work_mode', 't_temp', 't_fan_speed', 't_fan_power',
                        'f_temp_in', 't_control_value')
+  # The properties that a t_control_value report brings with it.
   _CONTROLLED_PROPERTIES = ('t_power', 't_fan_speed', 't_work_mode', 't_temp_heatcold', 't_eco',
                             't_temp', 't_fan_power', 't_fan_leftright', 't_fan_mute', 't_temptype')
   # The bit in t_control_value that tells the AC to change the value, and how to read the value.
@@ -397,6 +392,7 @@ class AcDevice(Device):
   def __init__(self, config: Dict[str, str], notifier: Callable[['Device'], None],
                settings: Settings = Settings()):
     super().__init__(config, AcProperties(), notifier, settings)
+    self._control_derived = False  # Whether all of t_control_value's properties were stored.
     self.topics = {
         'env_temp': 'f_temp_in',
         'fan_speed': 't_fan_speed',
@@ -423,6 +419,17 @@ class AcDevice(Device):
       if name == 't_power' and (value == Power.OFF or 't_work_mode' in self._reported):
         work_mode = 'off' if value == Power.OFF else self.get_work_mode()
         self._notify_listeners('t_work_mode', work_mode)
+
+  # @override because t_control_value brings several values.
+  def _handle_controlled_properties(self, name: str, value, repeated: bool) -> bool:
+    if name != 't_control_value':
+      return True
+    if self._control_derived:
+      if repeated and name in self.pending:
+        # Separate reports may have changed the values since this one was decoded.
+        self._update_controlled_properties(value)
+      self._reported.update(self._CONTROLLED_PROPERTIES)
+    return self._control_derived
 
   # @override to add special support for t_power.
   def queue_command(self, name: str, value) -> None:
@@ -673,6 +680,10 @@ class AcDevice(Device):
       raise ValueError('Cannot convert to control value property {}'.format(name))
 
   def _update_controlled_properties(self, control: int):
+    self._control_derived = False  # Until the end, as a value the bridge doesn't know raises.
+    if not control:
+      return  # From an AC that doesn't use it. It says nothing about the others.
+
     power = control_value.get_power(control)
     self.update_property('t_power', power)
 
@@ -702,6 +713,7 @@ class AcDevice(Device):
 
     temptype = control_value.get_temptype(control)
     self.update_property('t_temptype', temptype)
+    self._control_derived = True
 
 
 class FglDevice(Device):
