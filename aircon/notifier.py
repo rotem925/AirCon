@@ -20,6 +20,26 @@ else:
   TimeoutError = asyncio.exceptions.TimeoutError
 
 
+# The situations of an AC, and what the bridge sends it next:
+#
+#   no session      has_session=False                            POST
+#   registered      registered=True, until its key exchange      POST if that doesn't come in time
+#   working         has_session=True, available                  PUT
+#   on probation    has_session=True, unavailable: a new session PUT
+#                   after too many that did not work
+#
+# Probation ends well once no counter is at the limit. It ends with "no session" on an error, an
+# unreadable message, or a PUT accepted after the AC fetched every question and answered none.
+#
+# The AC is unavailable, and retried ever more slowly, once one of these counters reaches
+# `offline_after_failures`:
+#
+#                    goes up on                                  goes back to 0 on
+#   failures         every attempt or session that failed        an accepted PUT, or a new session of
+#                                                                an unavailable AC
+#   broken_sessions  a session with an unreadable message, or    a readable message
+#                    on probation with no answers
+#   rejected_puts    a PUT that got an error                     an accepted PUT
 @dataclass
 class _NotifyConfiguration:
   device: Device
@@ -111,7 +131,7 @@ class Notifier:
     config.broken_sessions = 0
     if not config.rejected_puts:
       config.logged_session = False  # This session works, so the next one is news.
-    if config.has_session and not self._is_offline(config):
+    if config.has_session and not self._on_probation(config):
       self._set_available(config)
 
   async def start(self, session: aiohttp.ClientSession):
@@ -166,6 +186,10 @@ class Notifier:
     return max(config.failures, config.broken_sessions,
                config.rejected_puts) >= self._settings.offline_after_failures
 
+  def _on_probation(self, config: _NotifyConfiguration) -> bool:
+    """Whether the AC has a session that still has to show that it works."""
+    return config.has_session and self._is_offline(config)
+
   def _delay(self, config: _NotifyConfiguration) -> float:
     """Seconds from one attempt to the next."""
     # Without a key exchange, an accepted registration is going to count as a failure.
@@ -203,8 +227,7 @@ class Notifier:
     logging.log(level, f'{config.device.name}: new session.')
     if not config.device.available:
       config.failures = 0
-      # After too many sessions that did not work, this one has to show first that it does.
-      if not self._is_offline(config):
+      if not self._on_probation(config):
         self._set_available(config)
       config.device.queue_status()
     config.wake.set()  # For what was queued since the registration.
@@ -254,7 +277,7 @@ class Notifier:
       config.failures = 0
       config.rejected_puts = 0
       config.retried = False
-      if not self._is_offline(config):
+      if not self._on_probation(config):
         self._set_available(config)
       elif not waiting:
         # The AC fetched the questions since the last attempt, and answered none of them. A new
