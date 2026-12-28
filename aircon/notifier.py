@@ -132,7 +132,7 @@ class Notifier:
         config.logged_crash = True
         logging.log(level, f'[KeepAlive] The loop of {config.device.name} failed, restarting it.',
                     exc_info=True)
-        await asyncio.sleep(self._KEEP_ALIVE_INTERVAL)
+        await asyncio.sleep(self._delay(config))
 
   async def _keep_alive(self, session: aiohttp.ClientSession, config: _NotifyConfiguration) -> None:
     while self._running:

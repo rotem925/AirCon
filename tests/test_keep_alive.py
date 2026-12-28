@@ -513,6 +513,21 @@ async def test_crashed_loop_restarts_alone(tmp_path, ac, broker, caplog, monkeyp
   assert ac.key_exchanges == other_ac.key_exchanges == 1
 
 
+async def test_crashed_loop_of_an_unavailable_ac_restarts_slowly(notifier, monkeypatch):
+  notifier._configurations[0].failures = 5
+  crashes = []
+
+  async def crash(self, session, config):
+    crashes.append(time.monotonic())
+    raise RuntimeError('made up')
+
+  monkeypatch.setattr(Notifier, '_perform_request', crash)
+  loop = asyncio.create_task(notifier.start(None))
+  await wait_for(lambda: len(crashes) >= 3)
+  loop.cancel()
+  assert gaps(crashes[:3]) == pytest.approx([0.8, 0.8], abs=0.15)
+
+
 def test_available_is_published_on_a_change_only(notifier):
   device = notifier._configurations[0].device
   published = []
