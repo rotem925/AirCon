@@ -1,8 +1,10 @@
+import argparse
 import json
 import logging
 
 import pytest
 
+import aircon.__main__ as bridge
 from aircon.discovery import perform_discovery
 
 _EMAIL = 'someone@made-up.example'
@@ -58,3 +60,22 @@ async def test_discovery_logs_no_secret(caplog):
   assert 'Made-up AC' in caplog.text
   for secret in (_EMAIL, _PASSWORD, _TOKEN, _LANIP_KEY):
     assert secret not in caplog.text
+
+
+async def test_discovery_prints_no_key(tmp_path, capsys, monkeypatch):
+  found = {'product_name': 'Made-up AC', 'oem_model': 'AEH-W4A1', 'sw_version': 'test 1.0',
+           'dsn': 'TESTDSN', 'temp_type': 'C', 'mac': '0a1b2c3d4e5f', 'lan_ip': '127.0.0.2',
+           'lanip_key': _LANIP_KEY, 'lanip_key_id': 987654}
+
+  async def discover(*args):
+    return [found]
+
+  monkeypatch.setattr(bridge, 'perform_discovery', discover)
+  await bridge.discovery(argparse.Namespace(app='tornado-us', user=_EMAIL, passwd=_PASSWORD,
+                                            device=None, properties=False,
+                                            prefix=f'{tmp_path}/config_'))
+  printed = capsys.readouterr().out
+  assert 'Made-up AC' in printed and '127.0.0.2' in printed
+  assert 'lanip_key' not in printed and _LANIP_KEY not in printed and '987654' not in printed
+  config = json.loads((tmp_path / 'config_madeupac.json').read_text())
+  assert config['lanip_key'] == _LANIP_KEY and config['lanip_key_id'] == 987654

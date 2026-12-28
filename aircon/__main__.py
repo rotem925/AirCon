@@ -287,8 +287,6 @@ async def discovery(parsed_args):
     print(
         textwrap.dedent(f"""Device {config['product_name']} has:
                               IP address: {config['lan_ip']}
-                              lanip_key: {config['lanip_key']}
-                              lanip_key_id: {config['lanip_key_id']}
                               {properties_text}
                               """))
 
