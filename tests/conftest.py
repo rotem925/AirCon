@@ -47,6 +47,7 @@ def fast_bridge(monkeypatch):
   monkeypatch.setattr(Notifier, '_get_local_ip', lambda self: '127.0.0.1')
   monkeypatch.setattr(Notifier, '_KEEP_ALIVE_INTERVAL', 0.2)
   monkeypatch.setattr(Notifier, '_REQUEST_TIMEOUT', 0.2)
+  monkeypatch.setattr(Notifier, '_TIME_TO_HANDLE_REQUESTS', 0.01)
   # The bridge never closes these two, so the tests have to.
   monkeypatch.setattr(web, 'AppRunner', _RecordedAppRunner)
   monkeypatch.setattr(bridge, 'MqttClient', _RecordedMqttClient)

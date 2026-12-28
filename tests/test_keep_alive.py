@@ -44,6 +44,12 @@ def notifier() -> Notifier:
 
 
 @pytest.fixture
+def real_spacing(monkeypatch) -> None:
+  """The time the AC gets after a fetch, as in the product."""
+  monkeypatch.setattr(Notifier, '_TIME_TO_HANDLE_REQUESTS', 0.1)
+
+
+@pytest.fixture
 def attempts(monkeypatch) -> list:
   """The time of every keep-alive the bridge sends. A stopped AC can't record them itself."""
   times = []
@@ -222,7 +228,8 @@ async def test_command_during_a_key_exchange_is_not_held_up(device, ac, broker, 
   assert device.available
 
 
-async def test_ac_that_never_fetches_is_not_flooded(tmp_path, ac, broker, monkeypatch):
+async def test_ac_that_never_fetches_is_not_flooded(tmp_path, ac, broker, real_spacing,
+                                                    monkeypatch):
   monkeypatch.setattr(Notifier, '_KEEP_ALIVE_INTERVAL', 1.0)
   ac.never_fetch = True
   await start_bridge(tmp_path, [ac], broker)
@@ -234,7 +241,8 @@ async def test_ac_that_never_fetches_is_not_flooded(tmp_path, ac, broker, monkey
   assert len([when for when, _ in requests_since(ac, 0) if when < first + 2]) <= 3
 
 
-async def test_waiting_questions_are_fetched_without_the_interval(tmp_path, ac, broker, monkeypatch):
+async def test_waiting_questions_are_fetched_without_the_interval(tmp_path, ac, broker,
+                                                                  real_spacing, monkeypatch):
   monkeypatch.setattr(Notifier, '_KEEP_ALIVE_INTERVAL', 10.0)
   await start_bridge(tmp_path, [ac], broker)
   await wait_for(lambda: ac.requests)
@@ -242,6 +250,21 @@ async def test_waiting_questions_are_fetched_without_the_interval(tmp_path, ac, 
   await asyncio.sleep(0.3)
   # One for the new session, and one for each question.
   assert len(ac.requests) == 8
+
+
+async def test_ac_gets_time_after_each_fetch(tmp_path, ac, broker, real_spacing, monkeypatch):
+  monkeypatch.setattr(Notifier, '_KEEP_ALIVE_INTERVAL', 10.0)  # Only wake-ups send anything.
+  await start_bridge(tmp_path, [ac], broker)
+  await wait_until_quiet(ac)
+  device = bridge_device(ac)
+  await asyncio.sleep(0.2)  # A new command does not wait for the last answer.
+  await broker.send(command_topic(ac, 't_temp'), '25')
+  await wait_for(lambda: ac.values['t_temp'] == 25 and not device.pending)
+  # The 7 questions, the command, and the question that reads it back.
+  assert len(ac.fetch_times) == 9
+  pauses = [min(when for when, _ in requests_since(ac, fetch)) - fetch
+            for fetch in ac.fetch_times[:-1]]
+  assert min(pauses) > 0.08
 
 
 async def test_burst_of_commands_is_one_keep_alive(device, ac, monkeypatch):
@@ -254,6 +277,7 @@ async def test_burst_of_commands_is_one_keep_alive(device, ac, monkeypatch):
   device.queue_status()
   await asyncio.sleep(0.6)
   assert methods_since(ac, start) == ['PUT']
+  assert requests_since(ac, start)[0][0] - start < 0.05  # Nothing was fetched just before.
 
 
 @pytest.mark.parametrize('failures, has_session, ends_early', [(0, True, True), (1, True, False),
@@ -318,8 +342,7 @@ async def test_ac_with_only_broken_sessions_becomes_unavailable(tmp_path, ac, br
   await start_bridge(tmp_path, [ac], broker, retry_cap=1.0)
   await wait_for(lambda: methods_since(ac, 0).count('POST') >= 6, timeout=10)
   posts = [when for when, method in requests_since(ac, 0) if method == 'POST']
-  # The wait starts after the session's last keep-alive, about 0.1 s after its registration.
-  assert gaps(posts[:6]) == pytest.approx([0.3, 0.3, 0.3, 0.5, 0.9], abs=0.15)
+  assert gaps(posts[:6]) == pytest.approx([0.2, 0.2, 0.2, 0.4, 0.8], abs=0.15)
   # A registration alone doesn't make it available again.
   assert [p for p in availability(ac, broker) if p == b'online'] == [b'online']
   assert broker_last(status_topic(ac, 'available')) == b'offline'

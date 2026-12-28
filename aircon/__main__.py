@@ -136,7 +136,7 @@ def setup_logger(log_level, use_stderr=False):
 
 async def setup_and_run_http_server(parsed_args, devices: [Device], notifier: Notifier):
   query_handlers = QueryHandlers(devices, notifier.key_exchanged, notifier.session_broken,
-                                 notifier.session_readable, notifier.notify)
+                                 notifier.session_readable, notifier.more_waiting)
   app = web.Application()
   app.add_routes([
       web.get('/hisense/status', query_handlers.get_status_handler),

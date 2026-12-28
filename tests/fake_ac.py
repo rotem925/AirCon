@@ -107,6 +107,7 @@ class FakeAc:
     self.corrupt_sessions = False  # Every new session is like after corrupt_session().
     self.requests: List[Tuple[float, str, str]] = []  # time.monotonic(), method, path
     self.fetched: List[dict] = []  # Empty answers (nothing was waiting) are left out.
+    self.fetch_times: List[float] = []  # time.monotonic() of each one in `fetched`.
     self.key_exchanges = 0
     self.errors: List[str] = []  # What went wrong in the AC's own requests to the bridge.
 
@@ -251,6 +252,7 @@ class FakeAc:
       data = from_bridge.decrypt(await resp.json())['data']
     if not data:
       return
+    self.fetch_times.append(time.monotonic())
     self.fetched.append(data)
     for entry in data.get('properties', []):
       if not self.ignore_commands:

@@ -29,6 +29,7 @@ class _NotifyConfiguration:
   has_session: bool = False
   registered: bool = False  # The AC accepted a new session, which waits for its key exchange.
   keys_exchanged: bool = False  # Since the last request for a new session.
+  busy_until: float = 0.0  # time.monotonic(). The AC still handles what the bridge sent it.
   wake: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -71,15 +72,22 @@ class Notifier:
     return next((config for config in self._configurations if config.device is device), None)
 
   def notify(self, device: Device) -> None:
-    """Something was queued for the AC, or more is waiting after it fetched something."""
+    """Something was queued for the AC."""
     config = self._get_configuration(device)
     if config:
       config.wake.set()
+
+  def more_waiting(self, device: Device) -> None:
+    """The AC fetched something, and has to be told of the rest once it had time to answer."""
+    config = self._get_configuration(device)
+    config.busy_until = time.monotonic() + self._TIME_TO_HANDLE_REQUESTS
+    config.wake.set()
 
   def key_exchanged(self, device: Device) -> None:
     """The AC completed a key exchange."""
     config = self._get_configuration(device)
     config.keys_exchanged = True
+    config.busy_until = time.monotonic() + self._TIME_TO_HANDLE_REQUESTS
     self._start_session_if_ready(config)
 
   def session_broken(self, device: Device) -> None:
@@ -131,7 +139,6 @@ class Notifier:
     """Waits for the next attempt, which comes early only if the AC can be told of a command."""
     logging.debug('[KeepAlive] Waiting for notification or timeout')
     start = time.monotonic()
-    had_session = config.has_session
     while self._running:
       remaining = start + self._delay(config) - time.monotonic()
       try:
@@ -139,10 +146,7 @@ class Notifier:
       except TimeoutError:
         return
       config.wake.clear()
-      if config.has_session and not had_session:
-        # The AC is still waiting for the answer to its key exchange, and may then fetch a command.
-        had_session = True
-        await asyncio.sleep(self._TIME_TO_HANDLE_REQUESTS)
+      await asyncio.sleep(config.busy_until - time.monotonic())  # Not at all if it has passed.
       if config.has_session and not config.failures and config.device.commands_queue.qsize():
         return
 
