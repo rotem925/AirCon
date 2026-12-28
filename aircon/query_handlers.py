@@ -18,9 +18,11 @@ from .error import Error, KeyIdReplaced, UnreadableMessage
 class QueryHandlers:
 
   def __init__(self, devices: [Device], key_exchanged: Callable[[Device], None],
-               session_broken: Callable[[Device], None]):
+               session_broken: Callable[[Device], None],
+               session_readable: Callable[[Device], None]):
     self._key_exchanged = key_exchanged
     self._session_broken = session_broken
+    self._session_readable = session_readable
     self._devices_map = {}
     for device in devices:
       self._devices_map[device.ip_address] = device
@@ -153,6 +155,7 @@ class QueryHandlers:
     sign = base64.b64encode(Encryption.hmac_digest(encryption.sign_key, text)).decode('utf-8')
     if sign != received_sign:
       raise UnreadableMessage('Invalid signature of a message.')
+    self._session_readable(device)
     logging.info('Decrypted: %s', text.decode('utf-8'))
     try:
       return json.loads(text.decode('utf-8'))

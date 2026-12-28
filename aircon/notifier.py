@@ -25,6 +25,7 @@ class _NotifyConfiguration:
   device: Device
   headers: dict
   failures: int = 0  # In a row.
+  broken_sessions: int = 0  # In a row, without a readable message from the AC in between.
   has_session: bool = False
   registered: bool = False  # The AC accepted a new session, which waits for its key exchange.
   keys_exchanged: bool = False  # Since the last request for a new session.
@@ -86,7 +87,16 @@ class Notifier:
     config = self._get_configuration(device)
     if config.has_session:  # Otherwise it was already counted.
       config.has_session = False
+      config.broken_sessions += 1
       self._count_failure(config)
+      config.wake.set()  # The time until the next attempt may have changed.
+
+  def session_readable(self, device: Device) -> None:
+    """The bridge could read a message from the AC."""
+    config = self._get_configuration(device)
+    config.broken_sessions = 0
+    if config.has_session:
+      config.device.available = True
 
   async def start(self, session: aiohttp.ClientSession):
     self._running = True
@@ -116,39 +126,40 @@ class Notifier:
         if config.has_session and max(queue_size, config.device.commands_queue.qsize()) > 1:
           # give some time to clean up the queues
           await asyncio.sleep(self._TIME_TO_HANDLE_REQUESTS)
-          continue
-      elif status is not None and not retried and not self._is_offline(config.failures):
+          if config.has_session:
+            continue
+      elif status is not None and not retried and not self._is_offline(config):
         retried = True
         continue
-      # Without a key exchange, an accepted registration is going to count as a failure.
-      await self._wait(config, self._delay(config.failures + int(config.registered)))
+      await self._wait(config)
 
-  async def _wait(self, config: _NotifyConfiguration, seconds: float) -> None:
+  async def _wait(self, config: _NotifyConfiguration) -> None:
     """Waits for the next attempt, which comes early only if the AC can be told of a command."""
     logging.debug('[KeepAlive] Waiting for notification or timeout')
-    deadline = time.monotonic() + seconds
+    start = time.monotonic()
     had_session = config.has_session
     while self._running:
+      remaining = start + self._delay(config) - time.monotonic()
       try:
-        await asyncio.wait_for(config.wake.wait(), timeout=deadline - time.monotonic())
+        await asyncio.wait_for(config.wake.wait(), timeout=remaining)
       except TimeoutError:
         return
       config.wake.clear()
-      if not config.has_session or config.failures:
-        continue
-      if not had_session:
+      if config.has_session and not had_session:
         # The AC is still waiting for the answer to its key exchange, and may then fetch a command.
         had_session = True
         await asyncio.sleep(self._TIME_TO_HANDLE_REQUESTS)
-      if config.device.commands_queue.qsize():
+      if config.has_session and not config.failures and config.device.commands_queue.qsize():
         return
 
-  def _is_offline(self, failures: int) -> bool:
-    return failures >= self._settings.offline_after_failures
+  def _is_offline(self, config: _NotifyConfiguration) -> bool:
+    return max(config.failures, config.broken_sessions) >= self._settings.offline_after_failures
 
-  def _delay(self, failures: int) -> float:
-    """Seconds until the next attempt, after a number of failures in a row."""
-    if not self._is_offline(failures):
+  def _delay(self, config: _NotifyConfiguration) -> float:
+    """Seconds from one attempt to the next."""
+    # Without a key exchange, an accepted registration is going to count as a failure.
+    failures = max(config.failures + int(config.registered), config.broken_sessions)
+    if failures < self._settings.offline_after_failures:
       return self._KEEP_ALIVE_INTERVAL
     # The limit on the exponent keeps the number from overflowing after days of failures.
     doublings = min(failures - self._settings.offline_after_failures, 30)
@@ -156,7 +167,7 @@ class Notifier:
 
   def _count_failure(self, config: _NotifyConfiguration) -> None:
     config.failures += 1
-    if self._is_offline(config.failures):
+    if self._is_offline(config):
       config.has_session = False
       config.device.available = False
       config.device.drop_all('AC unavailable')
@@ -168,7 +179,9 @@ class Notifier:
     config.has_session = True
     config.failures = 0
     if not config.device.available:
-      config.device.available = True
+      # After too many broken sessions, the answers have to show first that this one works.
+      if not self._is_offline(config):
+        config.device.available = True
       config.device.queue_status()
     config.wake.set()  # For what was queued since the registration.
 

@@ -103,6 +103,7 @@ class FakeAc:
     self.reject = False  # Answers every registration with an error.
     self.key_exchange_delay = 0.0
     self.lose_key_exchanges = False  # Accepts a registration, but its key exchange gets lost.
+    self.corrupt_sessions = False  # Every new session is like after corrupt_session().
     self.requests: List[Tuple[float, str, str]] = []  # time.monotonic(), method, path
     self.fetched: List[dict] = []  # Empty answers (nothing was waiting) are left out.
     self.key_exchanges = 0
@@ -239,6 +240,8 @@ class FakeAc:
     self._from_bridge = _Stream(lanip_key, f'{random_1}{random_2}{time_1}{time_2}'.encode('utf-8'))
     self._to_bridge = _Stream(lanip_key, f'{random_2}{random_1}{time_2}{time_1}'.encode('utf-8'))
     self.key_exchanges += 1
+    if self.corrupt_sessions:
+      self.corrupt_session()
 
   async def _fetch_command(self, uri: str) -> None:
     from_bridge = self._from_bridge

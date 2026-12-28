@@ -154,8 +154,10 @@ async def test_retry_slows_down_to_the_cap(device, ac, attempts):
   assert gaps(attempts[2:8]) == pytest.approx([0.2, 0.4, 0.8, 1.0, 1.0], abs=0.15)
 
 
-def test_retry_delay_after_days(notifier):
-  assert notifier._delay(100000) == 1.0
+async def test_retry_delay_after_days(notifier):
+  config = notifier._configurations[0]
+  config.failures = 100000
+  assert notifier._delay(config) == 1.0
 
 
 async def test_values_asked_right_away_on_return(device, ac, broker_last):
@@ -228,11 +230,11 @@ async def test_queued_command_ends_the_wait_only_in_a_working_session(notifier, 
   config = notifier._configurations[0]
   config.failures, config.has_session = failures, has_session
   start = time.monotonic()
-  waiting = asyncio.create_task(notifier._wait(config, 0.3))
+  waiting = asyncio.create_task(notifier._wait(config))
   await asyncio.sleep(0.05)
   config.device.queue_read('t_temp')
   await waiting
-  assert (time.monotonic() - start < 0.2) == ends_early
+  assert (time.monotonic() - start < 0.15) == ends_early
 
 
 async def test_broken_session_gets_a_new_one(device, ac, broker, broker_last, caplog):
@@ -257,6 +259,7 @@ async def test_unreadable_message_breaks_the_session(device, ac, caplog):
     await wait_for(lambda: ac.key_exchanges == count + 1, timeout=2)
     problems = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(problems) == count and not problems[-1].exc_info
+    await ac.report('t_temp', 24)  # Readable, so the broken sessions are not in a row.
   assert device.available
 
 
@@ -274,6 +277,48 @@ async def test_session_broken_during_a_request_stays_broken(device, ac, monkeypa
   await wait_for(lambda: len(ac.requests) > seen)
   assert ac.requests[seen][1] == 'POST'
   await wait_for(lambda: ac.key_exchanges == 2)
+
+
+async def test_ac_with_only_broken_sessions_becomes_unavailable(tmp_path, ac, broker, broker_last):
+  ac.corrupt_sessions = True
+  await start_bridge(tmp_path, [ac], broker, retry_cap=1.0)
+  await wait_for(lambda: methods_since(ac, 0).count('POST') >= 6, timeout=10)
+  posts = [when for when, method in requests_since(ac, 0) if method == 'POST']
+  # The wait starts after the session's last keep-alive, about 0.1 s after its registration.
+  assert gaps(posts[:6]) == pytest.approx([0.3, 0.3, 0.3, 0.5, 0.9], abs=0.15)
+  # A registration alone doesn't make it available again.
+  assert [p for p in availability(ac, broker) if p == b'online'] == [b'online']
+  assert broker_last(status_topic(ac, 'available')) == b'offline'
+  ac.corrupt_sessions = False
+  await wait_for(lambda: broker_last(status_topic(ac, 't_temp')) == b'24', timeout=3)
+  assert broker_last(status_topic(ac, 'available')) == b'online'
+  await wait_for(lambda: bridge_device(ac).commands_queue.empty())
+
+
+async def test_readable_message_resets_the_broken_sessions(device, ac, broker):
+  before = len(availability(ac, broker))
+  for count in range(2, 6):  # More broken sessions than it takes to become unavailable.
+    ac.corrupt_session()
+    await ac.report('t_temp', 23)
+    await wait_for(lambda: ac.key_exchanges == count, timeout=2)
+    await ac.report('t_temp', 22)
+  assert len(availability(ac, broker)) == before and device.available
+
+
+async def test_only_a_readable_message_resets_the_broken_sessions(notifier):
+  config = notifier._configurations[0]
+  device = config.device
+
+  def new_session():
+    config.registered = True
+    notifier.key_exchanged(device)
+
+  new_session()
+  notifier.session_broken(device)
+  new_session()
+  assert config.broken_sessions == 1 and config.failures == 0
+  notifier.session_readable(device)
+  assert config.broken_sessions == 0 and device.available
 
 
 async def test_broken_session_counts_once(notifier):
