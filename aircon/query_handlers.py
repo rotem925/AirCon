@@ -30,6 +30,7 @@ class QueryHandlers:
       self._devices_map[device.ip_address] = device
     self._unknown_ips = set()  # Already logged.
     self._failing = set()  # (IP, kind of fault) logged and not over yet.
+    self._unused = set()  # (IP, value name) the AC sends and the bridge does not use, logged once.
 
   def _get_requesting_device(self, request: web.Request) -> Device:
     """The AC that sent the request. Refuses a request from any other address."""
@@ -50,6 +51,13 @@ class QueryHandlers:
 
   def _fault_over(self, device: Device, kind: str) -> None:
     self._failing.discard((device.ip_address, kind))
+
+  def _log_unused(self, device: Device, name: str) -> None:
+    """Not a fault: information the first time, and at DEBUG after that."""
+    key = (device.ip_address, name)
+    level = logging.DEBUG if key in self._unused else logging.INFO
+    self._unused.add(key)
+    logging.log(level, f'{device.name}: sends {name}, which the bridge does not use.')
 
   async def key_exchange_handler(self, request: web.Request) -> web.Response:
     """Handles a key exchange.
@@ -118,7 +126,11 @@ class QueryHandlers:
       # Fix A/C typos.
       if name == 'f_votage':
         name = 'f_voltage'
-      data_type = device.get_property_type(name)
+      try:
+        data_type = device.get_property_type(name)
+      except KeyError:
+        self._log_unused(device, name)
+        return response
       value = data_type(update['data']['value'])
       device.handle_report(name, value)
       self._fault_over(device, f'report {name}')

@@ -154,3 +154,14 @@ def test_stale_updates_logged_once(ac, caplog):
   assert device.is_update_valid(6)
   assert not device.is_update_valid(2)
   assert len(problems(caplog)) == 2
+
+
+async def test_unknown_value_name_is_information_not_an_error(bridge_one_ac, ac, broker_last, caplog):
+  caplog.set_level(logging.DEBUG)
+  await ac.report('t_made_up', 1)
+  await ac.report('t_made_up', 2)
+  await ac.report('t_temp', 23)
+  await wait_for(lambda: broker_last(status_topic(ac, 't_temp')) == b'23')
+  assert len(lines(caplog, 'INFO', ac.name, 't_made_up')) == 1
+  assert len(lines(caplog, 'DEBUG', ac.name, 't_made_up', 'does not use')) == 1
+  assert not problems(caplog)
