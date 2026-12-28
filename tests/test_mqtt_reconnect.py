@@ -35,6 +35,11 @@ async def test_reconnect_announces_online_and_state(bridge_one_ac, ac, broker, b
   assert command_topic(ac, 't_temp') in broker.subscriptions
   assert f'homeassistant/climate/{ac.mac}/hvac/config' in broker.retained
   assert broker.retained[status_topic(ac, 'available')] == b'online'
+  # Home Assistant has to know the AC before its values mean anything.
+  topics = [topic for topic, _, _ in broker.published]
+  assert topics[:3] == ['hisense_ac/LWT', f'homeassistant/climate/{ac.mac}/hvac/config',
+                        status_topic(ac, 'available')]
+  assert topics.index(status_topic(ac, 't_temp')) > 2
   warnings = [r for r in caplog.records if r.levelname == 'WARNING' and 'MQTT' in r.message]
   assert len(warnings) == 1
 

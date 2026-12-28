@@ -8,8 +8,8 @@ import pytest
 from aircon.aircon import AcDevice
 from aircon.notifier import Notifier
 from aircon.settings import Settings
-from conftest import (_cleanups, bridge_device, command_topic, questions, start_bridge,
-                      status_topic, wait_for, wait_until_quiet, writes)
+from conftest import (PRODUCT_TIMING, _cleanups, bridge_device, command_topic, questions,
+                      start_bridge, status_topic, wait_for, wait_until_quiet, writes)
 from fake_ac import FakeAc
 
 SEVEN = {
@@ -86,6 +86,14 @@ async def post_unreadable(ac, message) -> int:
     url = f'http://127.0.0.1:{ac.bridge_port}/local_lan/property/datapoint.json'
     async with session.post(url, json=message) as resp:
       return resp.status
+
+
+def test_product_timing():
+  assert PRODUCT_TIMING == {
+      '_KEEP_ALIVE_INTERVAL': 10.0,
+      '_REQUEST_TIMEOUT': 5.0,
+      '_TIME_TO_HANDLE_REQUESTS': 0.1
+  }
 
 
 async def test_dead_ac_does_not_delay_the_others(tmp_path, ac, broker):

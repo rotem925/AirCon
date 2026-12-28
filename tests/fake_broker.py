@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import itertools
 import socket
 import threading
 from typing import Dict, List, Set, Tuple
@@ -26,10 +27,19 @@ def in_background(method):
   return wrapper
 
 
+# Below the ports the system gives to outgoing connections (from 32768), which could otherwise take
+# a port before its server starts to listen. Each port is handed out once.
+_ports = itertools.count(20000)
+
+
 def free_port() -> int:
-  with socket.socket() as sock:
-    sock.bind(('127.0.0.1', 0))
-    return sock.getsockname()[1]
+  for port in _ports:
+    with socket.socket() as sock:
+      try:
+        sock.bind(('', port))
+        return port
+      except OSError:
+        pass  # Taken.
 
 
 class FakeBroker:

@@ -23,6 +23,12 @@ assert aircon.__file__.startswith(os.path.dirname(os.path.dirname(os.path.abspat
 
 MAC = '0a1b2c3d4e5f'
 
+# As in the product, before fast_bridge shortens them.
+PRODUCT_TIMING = {
+    name: getattr(Notifier, name)
+    for name in ('_KEEP_ALIVE_INTERVAL', '_REQUEST_TIMEOUT', '_TIME_TO_HANDLE_REQUESTS')
+}
+
 _cleanups = []  # Async functions, run last to first after each test.
 _web_runners = []
 _mqtt_clients = []
