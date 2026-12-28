@@ -32,6 +32,7 @@ from .discovery import perform_discovery
 from .mqtt_client import MqttClient
 from .notifier import Notifier
 from .query_handlers import QueryHandlers
+from .settings import Settings
 
 
 async def query_status_device(device: Device):
@@ -61,6 +62,22 @@ def ParseArguments() -> argparse.Namespace:
 
   parser_run = subparsers.add_parser('run', help='Runs the server to control the device')
   parser_run.add_argument('-p', '--port', required=True, type=int, help='Port for the server.')
+  parser_run.add_argument('--status_interval',
+                          type=float,
+                          default=None,
+                          help='Seconds between routine value questions.')
+  parser_run.add_argument('--command_lifetime',
+                          type=float,
+                          default=None,
+                          help='Seconds before an unconfirmed command is dropped.')
+  parser_run.add_argument('--offline_after_failures',
+                          type=int,
+                          default=None,
+                          help='Keep-alive failures in a row before "unavailable".')
+  parser_run.add_argument('--retry_cap',
+                          type=float,
+                          default=None,
+                          help='Longest gap between attempts on an unavailable AC, in seconds.')
   group_device = parser_run.add_argument_group('Device', 'Arguments that are related to the device')
   group_device.add_argument('--config', required=True, action='append', help='LAN Config file.')
   group_device.add_argument('--type',
@@ -158,6 +175,7 @@ async def mqtt_loop(mqtt_client: MqttClient):
 
 
 async def run(parsed_args):
+  settings = Settings.from_args(parsed_args)
   notifier = Notifier(parsed_args.port)
   devices = []
   for i in range(len(parsed_args.config)):

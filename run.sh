@@ -8,6 +8,13 @@ MQTT_HOST=$(jq -r '.mqtt_host // ""' $OPTIONS_FILE)
 MQTT_USER=$(jq -r 'if (.mqtt_user and .mqtt_pass) then (.mqtt_user + ":" + .mqtt_pass) else "" end' $OPTIONS_FILE)
 APPS=$(jq -r '.app | length // 0' $OPTIONS_FILE)
 
+# Optional settings. Their defaults are in aircon/settings.py.
+settings=
+for i in status_interval command_lifetime offline_after_failures retry_cap
+  do value=$(jq -r ".$i // empty" $OPTIONS_FILE)
+  if [ -n "$value" ]; then settings="$settings --$i $value"; fi
+done
+
 mkdir -p $CONFIG_DIR
 if [ -z "$(find $CONFIG_DIR -maxdepth 1 -type f -name "config_*.json")" ]; then
   rm -f config_*.json
@@ -23,4 +30,4 @@ configs=
 for i in $(find $CONFIG_DIR -maxdepth 1 -type f -name "config_*.json" -exec basename {} \;)
   do configs="$configs --config $CONFIG_DIR/$i --type $TYPE"
 done
-python -m aircon --log_level $LOG_LEVEL run --port $PORT --mqtt_host "$MQTT_HOST" --mqtt_user "$MQTT_USER" $configs
+python -m aircon --log_level $LOG_LEVEL run --port $PORT --mqtt_host "$MQTT_HOST" --mqtt_user "$MQTT_USER" $settings $configs
