@@ -68,7 +68,8 @@ class FakeAc:
   """The AC's side of the protocol, for an AC of type AcDevice.
 
   mode 'control_value': the AC also has t_control_value, always built from `values` (it is not a
-  key in `values`). mode 'separate': the AC has no t_control_value and never answers for it.
+  key in `values`). mode 'separate': the AC has no t_control_value and answers for it only if
+  `report_instead` has a value for it.
   """
 
   _SESSION_TIMEOUT = 15.0

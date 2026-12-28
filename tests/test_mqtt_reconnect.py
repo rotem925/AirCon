@@ -1,8 +1,10 @@
 from dataclasses import fields
 import logging
 
+import pytest
+
 from aircon.properties import AcProperties
-from conftest import command_topic, start_bridge, status_topic, wait_for
+from conftest import command_topic, get_status, start_bridge, status_topic, wait_for
 
 _TIMEOUT = 15
 
@@ -47,6 +49,27 @@ async def test_values_from_control_value_published_after_reconnect(tmp_path, ac,
   await wait_for(lambda: broker_last(status_topic(ac, 't_temp')) == b'24')
   await wait_for(lambda: broker_last(status_topic(ac, 't_fan_speed')) == b'auto')
   assert set(published_to(broker, status_topic(ac, 't_work_mode'))) == {b'off'}
+
+
+@pytest.mark.parametrize('mode', ['separate'])
+async def test_control_value_of_0_changes_no_other_value(tmp_path, ac, broker, broker_last):
+  ac.values.update(t_fan_speed=9, t_fan_power=1)
+  ac.report_instead = {'t_control_value': 0}  # Asked for last, so after the real values.
+  await start_bridge(tmp_path, [ac], broker)
+  await wait_for(lambda: broker_last(status_topic(ac, 't_control_value')) == b'0', _TIMEOUT)
+  expected = {'t_power': b'on', 't_work_mode': b'cool', 't_temp': b'24', 't_fan_speed': b'higher',
+              't_fan_power': b'on'}
+
+  def published():
+    return {name: set(published_to(broker, status_topic(ac, name))) for name in expected}
+
+  assert published() == {name: {value} for name, value in expected.items()}
+  props = await get_status(ac)
+  assert props['t_temp'] == 24 and props['t_power'] == 'ON'
+  await restart_broker(broker)
+  await wait_for(lambda: broker_last(status_topic(ac, 't_work_mode')))
+  await wait_for(lambda: all(published().values()))
+  assert published() == {name: {value} for name, value in expected.items()}
 
 
 async def test_change_during_outage_published_after_reconnect(bridge_one_ac, ac, broker,

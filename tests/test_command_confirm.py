@@ -219,3 +219,13 @@ async def test_matching_report_before_the_fetch_confirms_nothing(mode, caplog):
   assert device.pending and not confirmations(caplog)
   device.handle_report(name, new)
   assert not device.pending and len(confirmations(caplog)) == 1
+
+
+async def test_control_value_of_0_says_nothing_about_a_command(device):
+  device.queue_command('t_temp', '25')
+  while device.next_command():
+    pass
+  device.handle_report('t_temp', 25)
+  device.handle_report('t_control_value', 0)
+  assert device.pending and device.commands_queue.empty()  # Not confirmed, and not sent again.
+  assert device.get_property('t_temp') == 25 and device.get_property('t_power') == Power.ON

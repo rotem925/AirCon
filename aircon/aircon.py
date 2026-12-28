@@ -152,8 +152,9 @@ class Device(object):
         # logging.debug('Updated properties: %s' % self._properties)
         if name == 't_control_value':
           self._control_derived = False
-          self._update_controlled_properties(value)  # Raises on a value it doesn't know.
-          self._control_derived = True
+          if value:  # 0 is from an AC that doesn't use it, and says nothing about the others.
+            self._update_controlled_properties(value)  # Raises on a value it doesn't know.
+            self._control_derived = True
       self._notify_listeners(name, notify_value)
 
   def _update_controlled_properties(self, control: int):
