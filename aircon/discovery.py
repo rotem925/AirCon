@@ -33,7 +33,7 @@ async def _sign_in(user: str, passwd: str, user_server: str, app_id: str, app_se
       'Host': user_server,
       'Accept-Encoding': 'gzip'
   }
-  logging.debug('POST /users/sign_in.json, body=%r, headers=%r', json.dumps(query), headers)
+  logging.debug('POST /users/sign_in.json')
   async with session.request('POST',
                              f'https://{user_server}/users/sign_in.json',
                              json=query,
@@ -46,14 +46,14 @@ async def _sign_in(user: str, passwd: str, user_server: str, app_id: str, app_se
     try:
       tokens = json.loads(resp_data)
     except UnicodeDecodeError:
-      logging.exception('Failed to parse login tokens to Hisense server:\nData: %r', resp_data)
+      logging.exception('Failed to parse login tokens to Hisense server.')
       sys.exit(1)
     return tokens['access_token']
 
 
 async def _get_devices(devices_server: str, access_token: str, headers: dict,
                        session: aiohttp.ClientSession, ssl_context: ssl.SSLContext):
-  logging.debug('GET /apiv1/devices.json, headers=%r', headers)
+  logging.debug('GET /apiv1/devices.json')
   async with session.get(f'https://{devices_server}/apiv1/devices.json',
                          headers=headers,
                          ssl=ssl_context) as resp:
@@ -65,7 +65,7 @@ async def _get_devices(devices_server: str, access_token: str, headers: dict,
     try:
       devices = json.loads(resp_data)
     except UnicodeDecodeError:
-      logging.exception('Failed to parse devices data from Hisense server:\nData: %r', resp_data)
+      logging.exception('Failed to parse devices data from Hisense server.')
       sys.exit(1)
     if not devices:
       logging.error('No device is configured! Please configure a device first.')
@@ -75,7 +75,7 @@ async def _get_devices(devices_server: str, access_token: str, headers: dict,
 
 async def _get_lanip(devices_server: str, dsn: str, headers: dict, session: aiohttp.ClientSession,
                      ssl_context: ssl.SSLContext):
-  logging.debug(f'GET /apiv1/dsns/{dsn}/lan.json, headers=%r', headers)
+  logging.debug(f'GET /apiv1/dsns/{dsn}/lan.json')
   async with session.get(f'https://{devices_server}/apiv1/dsns/{dsn}/lan.json',
                          headers=headers,
                          ssl=ssl_context) as resp:
@@ -88,7 +88,7 @@ async def _get_lanip(devices_server: str, dsn: str, headers: dict, session: aioh
 
 async def _get_device_properties(devices_server: str, dsn: str, headers: dict,
                                  session: aiohttp.ClientSession, ssl_context: ssl.SSLContext):
-  logging.debug(f'GET /apiv1/dsns/{dsn}/properties.json, headers=%r', headers)
+  logging.debug(f'GET /apiv1/dsns/{dsn}/properties.json')
   async with session.get(f'https://{devices_server}/apiv1/dsns/{dsn}/properties.json',
                          headers=headers,
                          ssl=ssl_context) as resp:
@@ -143,7 +143,7 @@ async def perform_discovery(session: aiohttp.ClientSession,
       'Accept-Encoding': 'gzip'
   }
   devices = await _get_devices(devices_server, access_token, headers, session, ssl_context)
-  logging.debug('Found devices: %r', devices)
+  logging.debug('Found devices: %r', [device['device']['product_name'] for device in devices])
   for device in devices:
     device_data = device['device']
     if device_filter and device_filter != device_data['product_name']:
