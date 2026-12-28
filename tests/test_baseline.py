@@ -36,6 +36,7 @@ async def test_discovery_message_unchanged(bridge_one_ac, ac, broker):
   }, {
       'topic': f'hisense_ac/{ac.mac}/available/status'
   }]
+  assert cfg['availability_mode'] == 'all'  # Both topics have to say online.
   assert cfg['modes'] == ['off', 'fan_only', 'heat', 'cool', 'dry', 'auto']
 
 

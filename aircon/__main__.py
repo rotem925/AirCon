@@ -185,6 +185,7 @@ def build_discovery_config(device: Device, mqtt_topics: dict) -> dict:
               'topic': mqtt_topics['pub'].format(device.mac_address, 'available')
           },
       ],
+      'availability_mode': 'all',
       'precision': 1.0,
       'temperature_unit': 'F' if device.is_fahrenheit else 'C'
   }
