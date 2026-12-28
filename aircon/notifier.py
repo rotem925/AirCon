@@ -65,8 +65,7 @@ class Notifier:
       self._condition.notify_all()
 
   def notify(self):
-    loop = asyncio.get_event_loop()
-    asyncio.run_coroutine_threadsafe(self._notify(), loop)
+    asyncio.create_task(self._notify())
 
   async def start(self, session: aiohttp.ClientSession):
     self._running = True

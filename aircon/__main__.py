@@ -167,11 +167,61 @@ async def setup_and_run_http_server(parsed_args, devices: [Device]):
   await site.start()
 
 
-async def mqtt_loop(mqtt_client: MqttClient):
-  _MQTT_LOOP_TIMEOUT = 1
-  while True:
-    mqtt_client.loop()
-    await asyncio.sleep(_MQTT_LOOP_TIMEOUT)
+def build_discovery_config(device: Device, mqtt_topics: dict) -> dict:
+  config = {
+      'unique_id': device.mac_address,
+      'device': {
+          'identifiers': [f'hisense_ac_{device.mac_address}'],
+          'manufacturer': f'Hisense ({device.app})',
+          'model': device.model,
+          'name': device.name,
+          'sw_version': device.sw_version
+      },
+      'availability': [
+          {
+              'topic': mqtt_topics['lwt']
+          },
+          {
+              'topic': mqtt_topics['pub'].format(device.mac_address, 'available')
+          },
+      ],
+      'precision': 1.0,
+      'temperature_unit': 'F' if device.is_fahrenheit else 'C'
+  }
+  topics = device.topics
+  if 'env_temp' in topics:
+    config['current_temperature_topic'] = mqtt_topics['pub'].format(
+        device.mac_address, topics['env_temp'])
+  if 'fan_speed' in topics:
+    config['fan_mode_command_topic'] = mqtt_topics['sub'].format(device.mac_address,
+                                                                 topics['fan_speed'])
+    config['fan_mode_state_topic'] = mqtt_topics['pub'].format(device.mac_address,
+                                                               topics['fan_speed'])
+    config['fan_modes'] = device.fan_modes
+  if 'work_mode' in topics:
+    config['mode_command_topic'] = mqtt_topics['sub'].format(device.mac_address,
+                                                             topics['work_mode'])
+    config['mode_state_topic'] = mqtt_topics['pub'].format(device.mac_address,
+                                                           topics['work_mode'])
+    config['modes'] = device.work_modes
+  # if 'power' in topics:
+  #   config['power_command_topic'] = mqtt_topics['sub'].format(device.mac_address,
+  #                                                             topics['power'])
+  #   config['power_state_topic'] = mqtt_topics['pub'].format(device.mac_address, topics['power'])
+  if 'swing_mode' in topics:
+    config['swing_mode_command_topic'] = mqtt_topics['sub'].format(
+        device.mac_address, topics['swing_mode'])
+    config['swing_mode_state_topic'] = mqtt_topics['pub'].format(device.mac_address,
+                                                                 topics['swing_mode'])
+    config['swing_modes'] = ['on', 'off']
+  if 'temp' in topics:
+    config['temperature_command_topic'] = mqtt_topics['sub'].format(
+        device.mac_address, topics['temp'])
+    config['temperature_state_topic'] = mqtt_topics['pub'].format(device.mac_address,
+                                                                  topics['temp'])
+    config['max_temp'] = '86' if device.is_fahrenheit else '30'
+    config['min_temp'] = '60.8' if device.is_fahrenheit else '16'
+  return config
 
 
 async def run(parsed_args):
@@ -185,7 +235,6 @@ async def run(parsed_args):
     notifier.register_device(device)
     devices.append(device)
 
-  mqtt_client = None
   if parsed_args.mqtt_host:
     mqtt_topics = {
         'pub':
@@ -197,75 +246,21 @@ async def run(parsed_args):
         'discovery':
             '/'.join((parsed_args.mqtt_discovery_prefix, 'climate', '{}', 'hvac', 'config'))
     }
-    mqtt_client = MqttClient(parsed_args.mqtt_client_id, mqtt_topics, devices)
+    discovery_messages = [(mqtt_topics['discovery'].format(device.mac_address),
+                           json.dumps(build_discovery_config(device, mqtt_topics)))
+                          for device in devices]
+    mqtt_client = MqttClient(parsed_args.mqtt_client_id, mqtt_topics, devices, discovery_messages)
     if parsed_args.mqtt_user:
       mqtt_client.username_pw_set(*parsed_args.mqtt_user.split(':', 1))
     mqtt_client.will_set(mqtt_topics['lwt'], payload='offline', retain=True)
-    mqtt_client.connect(parsed_args.mqtt_host, parsed_args.mqtt_port)
-    mqtt_client.publish(mqtt_topics['lwt'], payload='online', retain=True)
     for device in devices:
-      config = {
-          'unique_id': device.mac_address,
-          'device': {
-              'identifiers': [f'hisense_ac_{device.mac_address}'],
-              'manufacturer': f'Hisense ({device.app})',
-              'model': device.model,
-              'name': device.name,
-              'sw_version': device.sw_version
-          },
-          'availability': [
-              {
-                  'topic': mqtt_topics['lwt']
-              },
-              {
-                  'topic': mqtt_topics['pub'].format(device.mac_address, 'available')
-              },
-          ],
-          'precision': 1.0,
-          'temperature_unit': 'F' if device.is_fahrenheit else 'C'
-      }
-      topics = device.topics
-      if 'env_temp' in topics:
-        config['current_temperature_topic'] = mqtt_topics['pub'].format(
-            device.mac_address, topics['env_temp'])
-      if 'fan_speed' in topics:
-        config['fan_mode_command_topic'] = mqtt_topics['sub'].format(device.mac_address,
-                                                                     topics['fan_speed'])
-        config['fan_mode_state_topic'] = mqtt_topics['pub'].format(device.mac_address,
-                                                                   topics['fan_speed'])
-        config['fan_modes'] = device.fan_modes
-      if 'work_mode' in topics:
-        config['mode_command_topic'] = mqtt_topics['sub'].format(device.mac_address,
-                                                                 topics['work_mode'])
-        config['mode_state_topic'] = mqtt_topics['pub'].format(device.mac_address,
-                                                               topics['work_mode'])
-        config['modes'] = device.work_modes
-      # if 'power' in topics:
-      #   config['power_command_topic'] = mqtt_topics['sub'].format(device.mac_address,
-      #                                                             topics['power'])
-      #   config['power_state_topic'] = mqtt_topics['pub'].format(device.mac_address, topics['power'])
-      if 'swing_mode' in topics:
-        config['swing_mode_command_topic'] = mqtt_topics['sub'].format(
-            device.mac_address, topics['swing_mode'])
-        config['swing_mode_state_topic'] = mqtt_topics['pub'].format(device.mac_address,
-                                                                     topics['swing_mode'])
-        config['swing_modes'] = ['on', 'off']
-      if 'temp' in topics:
-        config['temperature_command_topic'] = mqtt_topics['sub'].format(
-            device.mac_address, topics['temp'])
-        config['temperature_state_topic'] = mqtt_topics['pub'].format(device.mac_address,
-                                                                      topics['temp'])
-        config['max_temp'] = '86' if device.is_fahrenheit else '30'
-        config['min_temp'] = '60.8' if device.is_fahrenheit else '16'
-
-      mqtt_client.publish(mqtt_topics['discovery'].format(device.mac_address),
-                          payload=json.dumps(config),
-                          retain=True)
       device.add_property_change_listener(mqtt_client.mqtt_publish_update)
+    mqtt_client.start(asyncio.get_running_loop(), parsed_args.mqtt_host, parsed_args.mqtt_port)
 
   async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(connect=5.0)) as session:
-    await asyncio.gather(mqtt_loop(mqtt_client), setup_and_run_http_server(parsed_args, devices),
-                         query_status_worker(devices), notifier.start(session))
+    # An AC answers its first registration with a request to the server, so it has to listen by then.
+    await setup_and_run_http_server(parsed_args, devices)
+    await asyncio.gather(query_status_worker(devices), notifier.start(session))
 
 
 def _escape_name(name: str):

@@ -1,39 +1,61 @@
+import asyncio
 from dataclasses import fields
 import enum
 import logging
 import paho.mqtt.client as mqtt
+from typing import List, Tuple
 
 from .aircon import Device
 from .properties import AcWorkMode, FglOperationMode
 
 
 class MqttClient(mqtt.Client):
+  """The network runs in a background thread, which only hands messages over to the event loop."""
 
-  def __init__(self, client_id: str, mqtt_topics: dict, devices: [Device]):
+  def __init__(self, client_id: str, mqtt_topics: dict, devices: [Device],
+               discovery_messages: List[Tuple[str, str]]):
     super().__init__(client_id=client_id, clean_session=True)
     self._mqtt_topics = mqtt_topics
     self._devices = devices
+    self._discovery_messages = discovery_messages  # topic, JSON payload
+    self._event_loop = None  # type: asyncio.AbstractEventLoop
 
     self.on_connect = self.mqtt_on_connect
     self.on_message = self.mqtt_on_message
 
+  def start(self, loop: asyncio.AbstractEventLoop, host: str, port: int) -> None:
+    """Connects in the background, and keeps trying while the broker is down."""
+    self._event_loop = loop
+    self.reconnect_delay_set(min_delay=1, max_delay=60)
+    self.connect_async(host, port)
+    self.loop_start()
+
   def mqtt_on_connect(self, client: mqtt.Client, userdata, flags, rc):
-    for device in self._devices:
-      client.subscribe([(self._mqtt_topics['sub'].format(device.mac_address, data_field.name), 0)
-                        for data_field in fields(device.get_all_properties())])
-    # Subscribe to subscription updates.
-    client.subscribe('$SYS/broker/log/M/subscribe/#')
+    self._event_loop.call_soon_threadsafe(self._on_connected)
 
   def mqtt_on_message(self, client: mqtt.Client, userdata, message: mqtt.MQTTMessage):
-    logging.info('MQTT message Topic: {}, Payload {}'.format(message.topic, message.payload))
-    if message.topic.startswith('$SYS/broker/log/M/subscribe'):
-      return self.mqtt_on_subscribe(message.payload)
-    mac_address = message.topic.rsplit('/', 3)[1]
-    prop_name = message.topic.rsplit('/', 3)[2]
-    payload = message.payload.decode('utf-8')
+    self._event_loop.call_soon_threadsafe(self._handle_message, message.topic, message.payload)
+
+  def _on_connected(self) -> None:
+    for device in self._devices:
+      self.subscribe([(self._mqtt_topics['sub'].format(device.mac_address, data_field.name), 0)
+                      for data_field in fields(device.get_all_properties())])
+    # Subscribe to subscription updates.
+    self.subscribe('$SYS/broker/log/M/subscribe/#')
+    self.publish(self._mqtt_topics['lwt'], payload='online', retain=True)
+    for topic, payload in self._discovery_messages:
+      self.publish(topic, payload=payload, retain=True)
+
+  def _handle_message(self, topic: str, payload: bytes) -> None:
+    logging.info('MQTT message Topic: {}, Payload {}'.format(topic, payload))
+    if topic.startswith('$SYS/broker/log/M/subscribe'):
+      return self.mqtt_on_subscribe(payload)
+    mac_address = topic.rsplit('/', 3)[1]
+    prop_name = topic.rsplit('/', 3)[2]
+    value = payload.decode('utf-8')
     if prop_name == 't_work_mode':
-      if payload == 'fan_only':
-        payload = 'FAN'
+      if value == 'fan_only':
+        value = 'FAN'
 
     for device in self._devices:
       if device.mac_address != mac_address:
@@ -41,10 +63,10 @@ class MqttClient(mqtt.Client):
       chosen_device = device
 
     try:
-      chosen_device.queue_command(prop_name, payload.upper())
+      chosen_device.queue_command(prop_name, value.upper())
     except Exception:
       logging.exception('Failed to parse value {} for property {}'.format(
-          payload.upper(), prop_name))
+          value.upper(), prop_name))
 
   def mqtt_on_subscribe(self, payload: bytes):
     # The last segment in the space delimited string is the topic.
