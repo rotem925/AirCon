@@ -125,7 +125,7 @@ class Device(object):
   def remove_property_change_listener(self, listener: Callable[[str, Any], None]):
     self._property_change_listeners.remove(listener)
 
-  def _notify_listeners(self, prop_name: str, value,retain: bool = False):
+  def _notify_listeners(self, prop_name: str, value,retain: bool = True):
     for listener in self._property_change_listeners:
       listener(self.mac_address, prop_name, value, retain)
 
