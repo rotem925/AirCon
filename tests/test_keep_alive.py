@@ -355,7 +355,8 @@ async def test_unreadable_message_breaks_the_session(device, ac, caplog):
   for count, message in enumerate(messages, start=1):
     assert await post_unreadable(ac, message) == 400
     await wait_for(lambda: ac.key_exchanges == count + 1, timeout=2)
-    problems = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    # Errors only: the third one in a row also makes the AC unavailable, which is a warning.
+    problems = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert len(problems) == count and not problems[-1].exc_info
     await ac.report('t_temp', 24)  # Readable, so the broken sessions are not in a row.
   assert device.available

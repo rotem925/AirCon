@@ -32,6 +32,10 @@ class _NotifyConfiguration:
   registered: bool = False  # The AC accepted a new session, which waits for its key exchange.
   keys_exchanged: bool = False  # Since the last request for a new session.
   busy_until: float = 0.0  # time.monotonic(). The AC still handles what the bridge sent it.
+  # What was already logged, so that a fault that persists is logged once.
+  logged_unavailable: bool = False
+  logged_session: bool = False
+  logged_crash: bool = False
   wake: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -98,15 +102,17 @@ class Notifier:
     if config.has_session:  # Otherwise it was already counted.
       config.has_session = False
       config.broken_sessions += 1
-      self._count_failure(config)
+      self._count_failure(config, 'its messages can\'t be read')
       config.wake.set()  # The time until the next attempt may have changed.
 
   def session_readable(self, device: Device) -> None:
     """The bridge could read a message from the AC."""
     config = self._get_configuration(device)
     config.broken_sessions = 0
+    if not config.rejected_puts:
+      config.logged_session = False  # This session works, so the next one is news.
     if config.has_session and not self._is_offline(config):
-      config.device.available = True
+      self._set_available(config)
 
   async def start(self, session: aiohttp.ClientSession):
     self._running = True
@@ -122,7 +128,10 @@ class Notifier:
       try:
         await self._keep_alive(session, config)
       except Exception:
-        logging.exception(f'[KeepAlive] The loop of {config.device.name} failed, restarting it.')
+        level = logging.DEBUG if config.logged_crash else logging.ERROR
+        config.logged_crash = True
+        logging.log(level, f'[KeepAlive] The loop of {config.device.name} failed, restarting it.',
+                    exc_info=True)
         await asyncio.sleep(self._KEEP_ALIVE_INTERVAL)
 
   async def _keep_alive(self, session: aiohttp.ClientSession, config: _NotifyConfiguration) -> None:
@@ -135,11 +144,12 @@ class Notifier:
         config.retried = True
         continue
       await self._wait(config, answered)
+      config.logged_crash = False
 
   async def _wait(self, config: _NotifyConfiguration, answered: bool) -> None:
     """Waits for the next attempt, which comes early only if the AC can be told of a command:
     it has a session, and answered the last attempt."""
-    logging.debug('[KeepAlive] Waiting for notification or timeout')
+    logging.debug(f'[KeepAlive] {config.device.name}: waiting for notification or timeout')
     start = time.monotonic()
     while self._running:
       remaining = start + self._delay(config) - time.monotonic()
@@ -167,9 +177,18 @@ class Notifier:
     doublings = min(failures - self._settings.offline_after_failures, 30)
     return min(self._KEEP_ALIVE_INTERVAL * 2**doublings, self._settings.retry_cap)
 
-  def _count_failure(self, config: _NotifyConfiguration) -> None:
+  def _set_available(self, config: _NotifyConfiguration) -> None:
+    if not config.device.available:
+      logging.info(f'{config.device.name}: available.')
+      config.logged_unavailable = False
+      config.device.available = True
+
+  def _count_failure(self, config: _NotifyConfiguration, reason: str) -> None:
     config.failures += 1
     if self._is_offline(config):
+      if not config.logged_unavailable:
+        config.logged_unavailable = True
+        logging.warning(f'{config.device.name}: unavailable, {reason}.')
       config.has_session = False
       config.device.available = False
       config.device.drop_all('AC unavailable')
@@ -179,11 +198,14 @@ class Notifier:
       return
     config.registered = False
     config.has_session = True
+    level = logging.DEBUG if config.logged_session else logging.INFO
+    config.logged_session = True
+    logging.log(level, f'{config.device.name}: new session.')
     if not config.device.available:
       config.failures = 0
       # After too many sessions that did not work, this one has to show first that it does.
       if not self._is_offline(config):
-        config.device.available = True
+        self._set_available(config)
       config.device.queue_status()
     config.wake.set()  # For what was queued since the registration.
 
@@ -191,8 +213,8 @@ class Notifier:
                              config: _NotifyConfiguration) -> Optional[int]:
     """Sends one keep-alive. Returns the status of the AC's answer, None if there was none."""
     if config.registered:
-      logging.error(f'[KeepAlive] {config.device.ip_address} did not complete a key exchange.')
-      self._count_failure(config)
+      logging.debug(f'[KeepAlive] {config.device.name} did not complete a key exchange.')
+      self._count_failure(config, 'it did not complete a key exchange')
     config.registered = False
     config.keys_exchanged = False
     method = 'PUT' if config.has_session else 'POST'
@@ -205,7 +227,7 @@ class Notifier:
         }
     }
     url = f'http://{config.device.ip_address}/local_reg.json'
-    logging.debug(f'[KeepAlive] Sending {method} {url} {json.dumps(body)}')
+    logging.debug(f'[KeepAlive] Sending {method} {url} {json.dumps(body)} to {config.device.name}')
     status = None
     try:
       async with session.request(method, url, json=body, headers=config.headers, timeout=self._REQUEST_TIMEOUT) as resp:
@@ -214,13 +236,14 @@ class Notifier:
           resp_data = await resp.text()
           raise ConnectionError(f'{resp.status}, {resp_data}')
     except Exception as e:
-      logging.error(f'[KeepAlive] Error: {repr(e)}')
-      logging.error(f'[KeepAlive] Failed to connect to {config.device.ip_address}, maybe it is offline?')
+      logging.debug(f'[KeepAlive] {config.device.name}: Error: {repr(e)}')
+      logging.debug(f'[KeepAlive] Failed to connect to {config.device.name} '
+                    f'({config.device.ip_address}), maybe it is offline?')
       if status is not None:
         config.has_session = False
         if method == 'PUT':
           config.rejected_puts += 1
-      self._count_failure(config)
+      self._count_failure(config, repr(e))
       return status
 
     if method == 'POST':
@@ -231,5 +254,5 @@ class Notifier:
       config.rejected_puts = 0
       config.retried = False
       if not self._is_offline(config):
-        config.device.available = True
+        self._set_available(config)
     return status

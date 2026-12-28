@@ -1,5 +1,6 @@
 import aiohttp
 from aiohttp import web
+from aiohttp.log import access_logger
 import argparse
 import asyncio
 import base64
@@ -158,7 +159,9 @@ async def setup_and_run_http_server(parsed_args, devices: [Device], notifier: No
       # '/local_lan/regtoken.json': query_handlers.module_request_handler,
       # '/local_lan/wifi_stop_ap.json': query_handlers.module_request_handler
   ])
-  runner = web.AppRunner(app)
+  # A line for each request of an AC, so only when debugging.
+  debug = logging.getLogger().isEnabledFor(logging.DEBUG)
+  runner = web.AppRunner(app, access_log=access_logger if debug else None)
   await runner.setup()
   site = web.TCPSite(runner, port=parsed_args.port)
   await site.start()
@@ -231,6 +234,7 @@ async def run(parsed_args):
     device = Device.create(config, notifier.notify, settings)
     notifier.register_device(device)
     devices.append(device)
+  logging.info(f'Bridge started. ACs: {", ".join(device.name for device in devices)}.')
 
   if parsed_args.mqtt_host:
     mqtt_topics = {

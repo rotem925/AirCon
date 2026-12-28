@@ -86,6 +86,7 @@ class Device(object):
 
     self._updates_seq_no = 0
     self._updates_seq_no_lock = threading.Lock()
+    self._logged_stale = False
 
     self._property_change_listeners = []  # type List[Callable[[str, Any], None]]
 
@@ -228,9 +229,12 @@ class Device(object):
     with self._updates_seq_no_lock:
       # Every once in a while the sequence number is zeroed out, so accept it.
       if self._updates_seq_no > cur_update_no and cur_update_no > 0:
-        logging.error('Stale update found %d. Last update used is %d.', cur_update_no,
-                      self._updates_seq_no)
+        level = logging.DEBUG if self._logged_stale else logging.ERROR
+        self._logged_stale = True
+        logging.log(level, '%s: Stale update found %d. Last update used is %d.', self.name,
+                    cur_update_no, self._updates_seq_no)
         return False  # Old update
+      self._logged_stale = False
       self._updates_seq_no = cur_update_no
       return True
 

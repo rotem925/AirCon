@@ -29,6 +29,7 @@ class QueryHandlers:
     for device in devices:
       self._devices_map[device.ip_address] = device
     self._unknown_ips = set()  # Already logged.
+    self._failing = set()  # (IP, kind of fault) logged and not over yet.
 
   def _get_requesting_device(self, request: web.Request) -> Device:
     """The AC that sent the request. Refuses a request from any other address."""
@@ -39,6 +40,16 @@ class QueryHandlers:
         logging.warning(f'Refused a request from {request.remote}, which is not a configured AC.')
       raise web.HTTPNotFound()
     return device
+
+  def _log_fault(self, device: Device, kind: str, message: str, exc_info: bool = False) -> None:
+    """An error the first time, and at DEBUG while the same fault goes on."""
+    key = (device.ip_address, kind)
+    level = logging.DEBUG if key in self._failing else logging.ERROR
+    self._failing.add(key)
+    logging.log(level, f'{device.name}: {message}', exc_info=exc_info)
+
+  def _fault_over(self, device: Device, kind: str) -> None:
+    self._failing.discard((device.ip_address, kind))
 
   async def key_exchange_handler(self, request: web.Request) -> web.Response:
     """Handles a key exchange.
@@ -55,12 +66,13 @@ class QueryHandlers:
     try:
       key = data['key_exchange']
       if key['ver'] != 1 or key['proto'] != 1 or key.get('sec'):
-        logging.error(f'Invalid key exchange: {data}')
+        self._log_fault(device, 'key exchange', f'Invalid key exchange: {data}')
         raise web.HTTPBadRequest(reason=f'Invalid key exchange: {data}')
       updated_keys = device.update_key(key)
     except KeyIdReplaced as e:
-      logging.error(f'{e.title}\n{e.message}')
+      self._log_fault(device, 'key exchange', f'{e.title} {e.message}')
       return web.Response(status=HTTPStatus.NOT_FOUND.value, reason=f'{e.title}\n{e.message}')
+    self._fault_over(device, 'key exchange')
     self._key_exchanged(device)
     return web.json_response(updated_keys)
 
@@ -87,18 +99,20 @@ class QueryHandlers:
     try:
       update = self._decrypt_and_validate(device, data)
     except UnreadableMessage as e:
-      logging.error(f'{device.name}: {e}')
+      self._log_fault(device, 'unreadable', str(e))
       self._session_broken(device)
       return web.Response(status=HTTPStatus.BAD_REQUEST.value, reason='Failed to parse property.')
     except Error:
-      logging.exception('Failed to parse property.')
+      self._log_fault(device, 'decode', 'Failed to parse property.', exc_info=True)
       return web.Response(status=HTTPStatus.BAD_REQUEST.value, reason='Failed to parse property.')
+    self._fault_over(device, 'decode')
     response = web.Response()
     if not device.is_update_valid(update['seq_no']):
       return response
+    name = None
     try:
       if not update['data']:
-        logging.info('Unsupported update message = {}'.format(update['seq_no']))
+        logging.debug('{}: Unsupported update message = {}'.format(device.name, update['seq_no']))
         return response
       name = update['data']['name']
       # Fix A/C typos.
@@ -107,8 +121,9 @@ class QueryHandlers:
       data_type = device.get_property_type(name)
       value = data_type(update['data']['value'])
       device.handle_report(name, value)
+      self._fault_over(device, f'report {name}')
     except Exception as ex:
-      logging.error('Failed to handle {}. Exception = {}'.format(update, ex))
+      self._log_fault(device, f'report {name}', f'Failed to handle {update}. Exception = {ex}')
       #TODO: Should return internal error?
     return response
 
@@ -135,13 +150,13 @@ class QueryHandlers:
     try:
       device.queue_command(request.query['property'], request.query['value'])
     except Exception as ex:
-      logging.exception('Failed to queue command.')
+      logging.exception(f'{device.name}: Failed to queue command.')
       raise web.HTTPBadRequest(f'Failed to queue command:\n{ex!r}')
     return web.json_response({'queued_commands': device.commands_queue.qsize()})
 
   def _encrypt_and_sign(self, device: Device, data: dict) -> dict:
     text = json.dumps(data)
-    logging.debug('Encrypting: {}'.format(text))
+    logging.debug('Encrypting: {} for {}'.format(text, device.name))
     text = text.encode('utf-8')
     encryption = device.get_app_encryption()
     return {
@@ -160,7 +175,8 @@ class QueryHandlers:
     if sign != received_sign:
       raise UnreadableMessage('Invalid signature of a message.')
     self._session_readable(device)
-    logging.info('Decrypted: %s', text.decode('utf-8'))
+    self._fault_over(device, 'unreadable')
+    logging.debug('Decrypted: %s from %s', text.decode('utf-8'), device.name)
     try:
       return json.loads(text.decode('utf-8'))
     except Exception as ex:
