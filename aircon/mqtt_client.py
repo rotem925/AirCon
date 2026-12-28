@@ -21,6 +21,7 @@ class MqttClient(mqtt.Client):
     self._event_loop = None  # type: asyncio.AbstractEventLoop
 
     self.on_connect = self.mqtt_on_connect
+    self.on_disconnect = self.mqtt_on_disconnect
     self.on_message = self.mqtt_on_message
 
   def start(self, loop: asyncio.AbstractEventLoop, host: str, port: int) -> None:
@@ -31,7 +32,14 @@ class MqttClient(mqtt.Client):
     self.loop_start()
 
   def mqtt_on_connect(self, client: mqtt.Client, userdata, flags, rc):
+    if rc != mqtt.CONNACK_ACCEPTED:
+      logging.error('MQTT broker refused the connection. {}'.format(mqtt.connack_string(rc)))
+      return
     self._event_loop.call_soon_threadsafe(self._on_connected)
+
+  def mqtt_on_disconnect(self, client: mqtt.Client, userdata, rc):
+    if rc != mqtt.MQTT_ERR_SUCCESS:
+      logging.warning('Disconnected from the MQTT broker. {}'.format(mqtt.error_string(rc)))
 
   def mqtt_on_message(self, client: mqtt.Client, userdata, message: mqtt.MQTTMessage):
     self._event_loop.call_soon_threadsafe(self._handle_message, message.topic, message.payload)
@@ -45,6 +53,9 @@ class MqttClient(mqtt.Client):
     self.publish(self._mqtt_topics['lwt'], payload='online', retain=True)
     for topic, payload in self._discovery_messages:
       self.publish(topic, payload=payload, retain=True)
+    # What was published while the connection was down is lost.
+    for device in self._devices:
+      device.republish()
 
   def _handle_message(self, topic: str, payload: bytes) -> None:
     logging.info('MQTT message Topic: {}, Payload {}'.format(topic, payload))

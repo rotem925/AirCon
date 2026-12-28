@@ -32,6 +32,8 @@ class Device(object):
   _FGL_DEVICES = re.compile(r'AP-W[ACDF]\dE')
   _FGLB_DEVICES = re.compile(r'AP-WB\dE')
   _HUMI_DEVICES = re.compile(r'0001-0401-000[12]')
+  # The properties that a t_control_value report brings with it.
+  _CONTROLLED_PROPERTIES = ()
 
   def __init__(self, config: Dict[str, str], properties: Properties, notifier: Callable[[None],
                                                                                         None]):
@@ -46,6 +48,7 @@ class Device(object):
     self._config = Config(config['lanip_key'], config['lanip_key_id'])
     self._properties = properties
     self._properties_lock = threading.RLock()
+    self._reported = set()  # Properties the AC has reported. The others hold built-in defaults.
     self._queue_listener = notifier
     self._available = False
     self.topics = {}
@@ -124,6 +127,21 @@ class Device(object):
 
   def _update_controlled_properties(self, control: int):
     raise NotImplementedError()
+
+  def report_property(self, name: str, value) -> None:
+    """Stores a value that the AC reported."""
+    with self._properties_lock:
+      self.update_property(name, value)
+      self._reported.add(name)
+      if name == 't_control_value' and value:
+        self._reported.update(self._CONTROLLED_PROPERTIES)
+
+  def republish(self) -> None:
+    """Publishes the availability and every value the AC has reported."""
+    self.available = self.available
+    with self._properties_lock:
+      for name in sorted(self._reported):
+        self.update_property(name, self.get_property(name))
 
   def get_command_seq_no(self) -> int:
     with self._commands_seq_no_lock:
@@ -220,6 +238,9 @@ class Device(object):
 
 class AcDevice(Device):
 
+  _CONTROLLED_PROPERTIES = ('t_power', 't_fan_speed', 't_work_mode', 't_temp_heatcold', 't_eco',
+                            't_temp', 't_fan_power', 't_fan_leftright', 't_fan_mute', 't_temptype')
+
   def __init__(self, config: Dict[str, str], notifier: Callable[[None], None]):
     super().__init__(config, AcProperties(), notifier)
     self.topics = {
@@ -240,7 +261,8 @@ class AcDevice(Device):
       notify_value = 'off' if name == 't_work_mode' and self.get_power() == Power.OFF else None
       super().update_property(name, value, notify_value)
       # HomeAssistant doesn't listen to changes in t_power, so notify also on a t_work_mode change.
-      if name == 't_power':
+      # While the AC is on, only a work mode it has reported is worth publishing.
+      if name == 't_power' and (value == Power.OFF or 't_work_mode' in self._reported):
         work_mode = 'off' if value == Power.OFF else self.get_work_mode()
         self._notify_listeners('t_work_mode', work_mode)
 
