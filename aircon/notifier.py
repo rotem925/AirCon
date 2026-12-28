@@ -71,7 +71,7 @@ class Notifier:
     return next((config for config in self._configurations if config.device is device), None)
 
   def notify(self, device: Device) -> None:
-    """Something was queued for the AC."""
+    """Something was queued for the AC, or more is waiting after it fetched something."""
     config = self._get_configuration(device)
     if config:
       config.wake.set()
@@ -119,15 +119,9 @@ class Notifier:
     retried = False  # After an error answer, only one attempt is made at once.
     while self._running:
       config.wake.clear()
-      queue_size = config.device.commands_queue.qsize()
       status = await self._perform_request(session, config)
       if status == HTTPStatus.ACCEPTED.value:
         retried = False
-        if config.has_session and max(queue_size, config.device.commands_queue.qsize()) > 1:
-          # give some time to clean up the queues
-          await asyncio.sleep(self._TIME_TO_HANDLE_REQUESTS)
-          if config.has_session:
-            continue
       elif status is not None and not retried and not self._is_offline(config):
         retried = True
         continue

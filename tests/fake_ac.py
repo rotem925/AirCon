@@ -101,6 +101,7 @@ class FakeAc:
     self.silent_properties: Set[str] = set()
     self.delay = 0.0
     self.reject = False  # Answers every registration with an error.
+    self.never_fetch = False  # Ignores that commands are waiting.
     self.key_exchange_delay = 0.0
     self.lose_key_exchanges = False  # Accepts a registration, but its key exchange gets lost.
     self.corrupt_sessions = False  # Every new session is like after corrupt_session().
@@ -213,7 +214,7 @@ class FakeAc:
           except Exception:
             self.forget_session()
             raise
-        if registration['notify'] and self._from_bridge:
+        if registration['notify'] and self._from_bridge and not self.never_fetch:
           await self._fetch_command(registration['uri'])
       except Exception as ex:
         self.errors.append(repr(ex))

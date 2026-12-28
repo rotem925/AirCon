@@ -19,10 +19,11 @@ class QueryHandlers:
 
   def __init__(self, devices: [Device], key_exchanged: Callable[[Device], None],
                session_broken: Callable[[Device], None],
-               session_readable: Callable[[Device], None]):
+               session_readable: Callable[[Device], None], notify: Callable[[Device], None]):
     self._key_exchanged = key_exchanged
     self._session_broken = session_broken
     self._session_readable = session_readable
+    self._notify = notify
     self._devices_map = {}
     for device in devices:
       self._devices_map[device.ip_address] = device
@@ -71,6 +72,8 @@ class QueryHandlers:
     device = self._get_requesting_device(request)
     command['seq_no'] = device.get_command_seq_no()
     command['data'] = device.next_command() or {}
+    if command['data'] and not device.commands_queue.empty():
+      self._notify(device)  # The AC takes one at a time, and has to be told of the rest.
     return web.json_response(self._encrypt_and_sign(device, command))
 
   async def property_update_handler(self, request: web.Request) -> web.Response:

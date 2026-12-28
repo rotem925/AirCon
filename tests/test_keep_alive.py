@@ -222,6 +222,40 @@ async def test_command_during_a_key_exchange_is_not_held_up(device, ac, broker, 
   assert device.available
 
 
+async def test_ac_that_never_fetches_is_not_flooded(tmp_path, ac, broker, monkeypatch):
+  monkeypatch.setattr(Notifier, '_KEEP_ALIVE_INTERVAL', 1.0)
+  ac.never_fetch = True
+  await start_bridge(tmp_path, [ac], broker)
+  await wait_for(lambda: ac.requests)
+  await asyncio.sleep(2)
+  assert bridge_device(ac).commands_queue.qsize() == 7
+  first = ac.requests[0][0]
+  # The new session, the news that questions are waiting, and one normal keep-alive.
+  assert len([when for when, _ in requests_since(ac, 0) if when < first + 2]) <= 3
+
+
+async def test_waiting_questions_are_fetched_without_the_interval(tmp_path, ac, broker, monkeypatch):
+  monkeypatch.setattr(Notifier, '_KEEP_ALIVE_INTERVAL', 10.0)
+  await start_bridge(tmp_path, [ac], broker)
+  await wait_for(lambda: ac.requests)
+  await wait_for(lambda: set(questions(ac)) == SEVEN, timeout=1.5)
+  await asyncio.sleep(0.3)
+  # One for the new session, and one for each question.
+  assert len(ac.requests) == 8
+
+
+async def test_burst_of_commands_is_one_keep_alive(device, ac, monkeypatch):
+  seen = len(ac.requests)
+  await wait_for(lambda: len(ac.requests) > seen)
+  await asyncio.sleep(0.05)  # The bridge now waits for the short interval, one last time.
+  monkeypatch.setattr(Notifier, '_KEEP_ALIVE_INTERVAL', 10.0)
+  ac.never_fetch = True
+  start = time.monotonic()
+  device.queue_status()
+  await asyncio.sleep(0.6)
+  assert methods_since(ac, start) == ['PUT']
+
+
 @pytest.mark.parametrize('failures, has_session, ends_early', [(0, True, True), (1, True, False),
                                                                (0, False, False)])
 async def test_queued_command_ends_the_wait_only_in_a_working_session(notifier, failures,
