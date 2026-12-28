@@ -170,11 +170,11 @@ class Device(object):
       self._check_answer(self.pending[name])
 
   def _check_answer(self, pending: PendingCommand) -> None:
+    if not pending.fetched:
+      return  # A late answer to an earlier question says nothing about this command.
     if all(self.get_property(name) == value for name, value in pending.expected.items()):
       logging.info(f'{self.name}: command confirmed: {pending}')
       self._remove_pending(pending)
-    elif not pending.fetched:
-      return
     elif pending.attempts == 1:
       pending.attempts = 2
       pending.fetched = False

@@ -201,3 +201,21 @@ async def test_turning_on_with_a_mode_is_one_command(device, caplog):
   assert device.pending['t_control_value'].expected['t_power'] == Power.ON
   received = [r for r in caplog.records if 'received' in r.getMessage()]
   assert len(received) == 1 and 'Test AC' in received[0].getMessage()
+
+
+@both_modes
+async def test_matching_report_before_the_fetch_confirms_nothing(mode, caplog):
+  caplog.set_level(logging.INFO)
+  device = AcDevice(_DEVICE_CONFIG, lambda: None)
+  device.available = True
+  name, old, new = 't_temp', 24, 25
+  if mode == 'control_value':
+    name, old, new = 't_control_value', control(temp=24), control(temp=25)
+  device.handle_report(name, old)
+  device.queue_command('t_temp', '25')
+  device.handle_report(name, new)  # A late answer to an earlier question.
+  assert device.pending and not confirmations(caplog)
+  assert is_write(device.next_command())
+  assert device.pending and not confirmations(caplog)
+  device.handle_report(name, new)
+  assert not device.pending and len(confirmations(caplog)) == 1
