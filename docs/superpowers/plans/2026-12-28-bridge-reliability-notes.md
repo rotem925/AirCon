@@ -20,6 +20,28 @@ first run against real ACs. The design doc is `docs/superpowers/specs/2026-12-28
 - **Discovery** no longer logs or prints the account password, the access token or an AC key.
 - **Tests** run each test file in its own container in parallel (`tests/run.sh`).
 
+## What the first run against the real ACs showed (2026-12-28)
+
+- **An AC needs time to apply a command.** The 2016-firmware AC returned the old value when asked 0.2 s
+  after a write, and had applied it about a second later. The bridge now waits before it reads back:
+  2 s after the AC fetched the command, then 5 s and 10 s later if the value is still different
+  (`Device._READBACK_DELAYS`), and only then sends the command once more. This replaces "asks once"
+  in the design doc.
+- **One item per contact:** each AC fetches exactly one item when told that something is waiting.
+- **No AC here has `t_control_value`.** The 2018 firmware answers that question with status 404 and the
+  2016 firmware with 500; all use separate values.
+- **A module that cannot reach its cloud reports stale values.** With the internet blocked on the
+  router, the 2018-firmware modules answered every question with the last state set over the LAN: a
+  change made with the IR remote never showed, and the room temperature did not move for 14 hours. The
+  old code got the same answers. Minutes after the block was lifted the modules connected to the cloud
+  (TCP 80/443, UDP 55055/55056) and began reporting the real state by themselves. The 2016 firmware
+  reports remote changes by itself even while blocked. Whether a module needs the cloud once after
+  power-up or all the time is not known yet.
+- **ACs send values the bridge does not model** (`t_IAB`, `t_IBC`, `f_e_inhight`, `version`,
+  `hardware_type`, `oem_host_version`). They are ignored and logged once as information.
+- Two ACs with a weak Wi-Fi link dropped off the network for 10 to 60 s every few minutes, with or
+  without the bridge running.
+
 ## Check on the first run against real ACs (log level DEBUG for the first minutes)
 
 1. What the AC reports right after a write. If the read-back 0.1 s later still returns the old value, every

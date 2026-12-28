@@ -1,5 +1,8 @@
 # Bridge reliability: design
 
+> What changed while building and on the first run against real ACs is in
+> `docs/superpowers/plans/2026-12-28-bridge-reliability-notes.md`. Where the two differ, the notes are right.
+
 Date: 2026-12-28. Branch: `develop` (local only, never pushed until the owner says so).
 
 ## Why
