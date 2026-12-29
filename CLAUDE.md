@@ -12,7 +12,8 @@ air conditioners (ACs) with Hisense Wi-Fi modules. It runs in a Docker container
 
 ## Rules
 
-- Work on the local branch `develop`. Never push, and never merge to `master`, without asking.
+- Give each change its own branch, named for the change (e.g. `fix/power-on-keeps-target-temperature`).
+  Never push, and never merge to `master`, without asking. Delete the local branch after the merge.
 - Never start, build or restart the bridge's container, and never contact a real AC, without asking.
   Tests use the simulated AC only.
 - Never print or log an AC key (`lanip_key`), a session key or a password. Tests use made-up values.
