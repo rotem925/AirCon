@@ -12,7 +12,7 @@ import random
 import secrets
 import string
 import time
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from aircon.properties import AcProperties
@@ -98,6 +98,7 @@ class FakeAc:
     del self.values['t_control_value']
     self.values.update(t_power=1, t_work_mode=2, t_temp=24, f_temp_in=77.0, f_humidity=50)
     self.ignore_commands = False
+    self.power_on_temp: Optional[int] = None  # The target this AC goes to by itself when turned on.
     self.apply_delay = 0.0  # Seconds from fetching a write until the AC reports the new value.
     self.report_instead: Dict[str, Any] = {}  # Also changes t_control_value, for its fields.
     self.silent_properties: Set[str] = set()
@@ -261,10 +262,14 @@ class FakeAc:
       if self.ignore_commands:
         continue
       name, value = entry['property']['name'], entry['property']['value']
+      turned_on = name == 't_power' and value == 1 and self.values.get('t_power') == 0
       if self.apply_delay:
         asyncio.get_running_loop().call_later(self.apply_delay, self._apply, name, value)
       else:
         self._apply(name, value)
+      if turned_on and self.power_on_temp is not None:
+        self.values['t_temp'] = self.power_on_temp
+        await self._post_value('/local_lan/property/datapoint.json', 't_temp', self.power_on_temp)
     for entry in data.get('cmds', []):
       name = parse_qs(urlparse(entry['cmd']['resource']).query)['name'][0]
       value = self._current_value(name)

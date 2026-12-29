@@ -471,17 +471,23 @@ class AcDevice(Device):
   def queue_command(self, name: str, value) -> None:
     # HomeAssistant doesn't have a designated turn on button in climate.mqtt.
     # Furthermore, turn_on doesn't send the right command...
+    keep_temp = None
     if name == 't_work_mode':
       if value == 'OFF':
         # Pass the command to t_power instead of t_work_mode.
         name = 't_power'
       elif self.available and not self.get_property('t_control_value'):
         AcWorkMode[value]  # Raises on an unknown mode, before anything is queued.
+        keep_temp = self._temp_to_keep()
         # Also turn on the AC (if it hasn't already). In t_control_value, set_work_mode() does it.
         super().queue_command('t_power', 'ON')
 
     # Run base.
     super().queue_command(name, value)
+
+    if keep_temp is not None:
+      # Some ACs go to a target of their own when turned on. Sent last, after power and mode.
+      super().queue_command('t_temp', keep_temp)
 
     # Handle turning on FastColdHeat
     if name == 't_temp_heatcold' and value == 'ON':
@@ -489,6 +495,14 @@ class AcDevice(Device):
       super().queue_command('t_fan_mute', 'OFF')
       super().queue_command('t_sleep', 'STOP')
       super().queue_command('t_temp_eight', 'OFF')
+
+  def _temp_to_keep(self) -> Optional[int]:
+    """The target temperature to send again when turning the AC on, None for nothing to send."""
+    if self.get_power() != Power.OFF or 't_power' not in self._reported:
+      return None  # Already on, or not known to be off.
+    if 't_temp' not in self._reported or 't_temp' in self.pending:
+      return None  # No target from the AC yet, or a newer one is on its way.
+    return self.get_property('t_temp')
 
   # @override because t_control_value brings several values.
   def _expected_values(self, name: str, value) -> Dict[str, Any]:
